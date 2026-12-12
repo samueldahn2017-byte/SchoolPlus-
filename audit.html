@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SchoolPlus · Audit Trail</title>
+  <link rel="stylesheet" href="styles.css">
+  <style>
+    .audit-pre { white-space:pre-wrap; font-size:12px; background:#f5f3ff; padding:8px; border-radius:6px; margin-top:6px; font-family:Consolas, monospace; }
+    details summary { cursor:pointer; }
+    .tabbtn.off { opacity:.55; }
+    .chips { display:flex; gap:8px; flex-wrap:wrap; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>🔍 Audit Trail · <span class="school-name">SchoolPlus</span></h1>
+    <button onclick="location.href='dashboard.html'">← Dashboard</button>
+  </header>
+
+  <main>
+    <div class="actions">
+      <button class="small tabbtn" id="tabCh">Record changes</button>
+      <button class="small tabbtn off" id="tabLg">Logins</button>
+    </div>
+
+    <div class="card">
+      <div class="form-row">
+        <div><label for="fFrom">From</label><input id="fFrom" type="date"></div>
+        <div><label for="fTo">To</label><input id="fTo" type="date"></div>
+        <div><label for="fPerson">Person</label><input id="fPerson" placeholder="Name or email"></div>
+        <div class="ch"><label for="fTable">Records</label><select id="fTable"></select></div>
+        <div class="ch"><label for="fAction">Action</label>
+          <select id="fAction"><option value="">All</option><option value="INSERT">Added</option>
+            <option value="UPDATE">Edited</option><option value="DELETE">Deleted</option></select></div>
+        <div class="ch"><label for="fStudent">Student</label><input id="fStudent" placeholder="Student name"></div>
+        <div class="lg" style="display:none"><label for="fEvent">Event</label>
+          <select id="fEvent"><option value="">All</option><option value="login">Logins</option>
+            <option value="logout">Logouts</option><option value="failed_login">Failed logins</option></select></div>
+        <div><button id="goBtn">Show</button></div>
+      </div>
+      <div class="chips ch" style="margin-top:12px">
+        <button class="small" onclick="quick('grades')">Grades</button>
+        <button class="small" onclick="quick('payments')">Payments</button>
+        <button class="small" onclick="quick('invoices')">Invoices</button>
+        <button class="small" onclick="quick('profiles')">Users &amp; roles</button>
+        <button class="small" onclick="quick('')">Everything</button>
+      </div>
+    </div>
+
+    <p id="msg" class="error"></p>
+    <div class="actions" style="justify-content:space-between;align-items:center;margin-top:10px">
+      <span class="summary" id="count"></span>
+      <button class="small" id="csvBtn">⬇ Download CSV</button>
+    </div>
+
+    <div class="table-wrap" id="chWrap">
+      <table>
+        <thead><tr><th>When</th><th>Who</th><th>Action</th><th>Record</th><th>Student</th><th>Details</th></tr></thead>
+        <tbody id="chRows"></tbody>
+      </table>
+    </div>
+    <div class="table-wrap" id="lgWrap" style="display:none">
+      <table>
+        <thead><tr><th>When</th><th>Who</th><th>Event</th><th>IP address</th><th>Device</th></tr></thead>
+        <tbody id="lgRows"></tbody>
+      </table>
+    </div>
+    <button id="moreBtn" style="display:none">Load more</button>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+  <script src="config.js"></script>
+  <script>
+    const $ = id => document.getElementById(id);
+    const PAGE = 100;
+    const TABLES = { grades: "Grades", payments: "Payments", invoices: "Invoices", scholarships: "Scholarships",
+      fee_structure: "Fee structure", expenses: "Expenses", payroll: "Payroll", students: "Students",
+      parents: "Parents", parent_students: "Parent links", profiles: "Users and roles", attendance: "Attendance",
+      report_comments: "Report comments", grading_periods: "Period locks", submissions: "Assignment scores",
+      discipline_records: "Discipline", school_settings: "School settings", staff: "Staff records",
+      classes: "Classes", class_subjects: "Class subjects" };
+
+    let me = null, tab = "changes", rows = [], offset = 0;
+    let studentMap = {}, students = [], csMap = {}, classes = {}, subjects = {}, periods = {};
+
+    async function start() {
+      loadSchoolName();
+      me = await requireRole(["admin", "principal"]);
+      if (!me) return;
+      $("fFrom").value = new Date(Date.now() - 7 * 864e5).toISOString().slice(0, 10);
+      $("fTo").value = new Date().toISOString().slice(0, 10);
+      $("fTable").innerHTML = '<option value="">All records</option>' +
+        Object.entries(TABLES).map(([k, v]) => `<option value="${k}">${v}</option>`).join("");
+
+      const [st, cs, cl, sb, gp] = await Promise.all([
+        db.from("students").select("id, first_name, last_name"),
+        db.from("class_subjects").select("id, class_id, subject_id"),
+        db.from("classes").select("id, name"),
+        db.from("subjects").select("id, name"),
+        db.from("grading_periods").select("id, name")
+      ]);
+      students = st.data || [];
+      students.forEach(s => studentMap[s.id] = s.first_name + " " + s.last_name);
+      (cs.data || []).forEach(x => csMap[x.id] = x);
+      (cl.data || []).forEach(x => classes[x.id] = x.name);
+      (sb.data || []).forEach(x => subjects[x.id] = x.name);
+      (gp.data || []).forEach(x => periods[x.id] = x.name);
+      run(true);
+    }
+
+    // ----- helpers -----
+    const fromISO = () => $("fFrom").value ? new Date($("fFrom").value + "T00:00:00").toISOString() : null;
+    const toISO = () => $("fTo").value ? new Date(new Date($("fTo").value + "T00:00:00").getTime() + 864e5).toISOString() : null;
+    const when = t => new Date(t).toLocaleString();
+
+    function device(ua) {
+      ua = ua || "";
+      const b = /Edg\//.test(ua) ? "Edge" : /Chrome\//.test(ua) ? "Chrome" : /Firefox\//.test(ua) ? "Firefox" : /Safari\//.test(ua) ? "Safari" : "Browser";
+      const o = /Android/.test(ua) ? "Android" : /iPhone|iPad/.test(ua) ? "iOS" : /Windows/.test(ua) ? "Windows" : /Mac/.test(ua) ? "Mac" : /Linux/.test(ua) ? "Linux" : "";
+      return o ? b + " on " + o : b;
+    }
+
+    function describe(r) {
+      const d = r.row_data || {};
+      const nameOf = x => [x.first_name, x.last_name].filter(Boolean).join(" ");
+      switch (r.table_name) {
+        case "grades": {
+          const cs = csMap[d.class_subject_id] || {};
+          return [classes[cs.class_id], subjects[cs.subject_id], periods[d.grading_period_id]].filter(Boolean).join(" · ") || "Grade";
+        }
+        case "payments": return (d.receipt_number || "Payment") + " · " + formatMoney(d.amount);
+        case "invoices": return (d.description || "Invoice") + " · " + formatMoney(d.amount);
+        case "scholarships": return (d.name || "Scholarship") + " · " + formatMoney(d.discount_amount);
+        case "expenses": return (d.description || "Expense") + " · " + formatMoney(d.amount);
+        case "payroll": return "Payroll " + (d.pay_month || "");
+        case "students": return nameOf(d);
+        case "parents": return d.full_name || "";
+        case "profiles": return (d.full_name || "") + (d.role ? " (" + d.role.replace("_", " ") + ")" : "");
+        case "grading_periods": return (d.name || "") + (d.is_locked ? " · locked" : "");
+        case "classes": return d.name || "";
+        case "staff": return d.staff_number || "";
+        default: return "";
+      }
+    }
+
+    function summary(r) {
+      if (r.action === "INSERT") return "New record";
+      if (r.action === "DELETE") return "Record deleted";
+      const keys = Object.keys(r.changes || {});
+      if (!keys.length) return "Edited";
+      const k = keys[0], c = r.changes[k];
+      return `${k}: ${c.old ?? "—"} → ${c.new ?? "—"}` + (keys.length > 1 ? `  (+${keys.length - 1} more)` : "");
+    }
+
+    function details(r) {
+      if (r.action === "UPDATE") {
+        return Object.entries(r.changes || {}).map(([k, v]) => `${k}: ${v.old ?? "—"} → ${v.new ?? "—"}`).join("\n");
+      }
+      return Object.entries(r.row_data || {}).filter(([, v]) => v !== null && v !== "").map(([k, v]) => `${k}: ${v}`).join("\n");
+    }
+
+    const pill = a => a === "INSERT" ? '<span class="pill approved">Added</span>'
+      : a === "DELETE" ? '<span class="pill rejected">Deleted</span>' : '<span class="pill pending">Edited</span>';
+
+    // ----- loading -----
+    async function run(reset) {
+      if (reset) { offset = 0; rows = []; }
+      showMsg("", true);
+      const isCh = tab === "changes";
+      let q = db.from(isCh ? "audit_log" : "login_log").select("*")
+        .order("created_at", { ascending: false }).range(offset, offset + PAGE - 1);
+      if (fromISO()) q = q.gte("created_at", fromISO());
+      if (toISO()) q = q.lt("created_at", toISO());
+      const person = val("fPerson");
+
+      if (isCh) {
+        if (person) q = q.ilike("actor_name", "%" + person + "%");
+        if ($("fTable").value) q = q.eq("table_name", $("fTable").value);
+        if ($("fAction").value) q = q.eq("action", $("fAction").value);
+        const sq = val("fStudent").toLowerCase();
+        if (sq) {
+          const ids = students.filter(s => (s.first_name + " " + s.last_name).toLowerCase().includes(sq)).map(s => s.id);
+          if (!ids.length) { rows = []; draw(0); return; }
+          q = q.in("student_id", ids);
+        }
+      } else {
+        if (person) q = q.or(`user_name.ilike.%${person}%,email.ilike.%${person}%`);
+        if ($("fEvent").value) q = q.eq("event", $("fEvent").value);
+      }
+
+      const { data, error } = await q;
+      if (error) { showMsg("Could not load the log: " + error.message, false); return; }
+      rows = rows.concat(data || []);
+      offset += PAGE;
+      draw((data || []).length);
+    }
+
+    function draw(lastBatch) {
+      $("count").textContent = rows.length + " entr" + (rows.length === 1 ? "y" : "ies") + " shown";
+      $("moreBtn").style.display = lastBatch === PAGE ? "" : "none";
+
+      if (tab === "changes") {
+        $("chRows").innerHTML = rows.map(r => `
+          <tr>
+            <td>${when(r.created_at)}</td>
+            <td><b>${esc(r.actor_name || "—")}</b><div class="sub">${esc((r.actor_role || "").replace("_", " "))}</div></td>
+            <td>${pill(r.action)}</td>
+            <td><b>${esc(TABLES[r.table_name] || r.table_name)}</b><div class="sub">${esc(describe(r))}</div></td>
+            <td>${esc(studentMap[r.student_id] || "")}</td>
+            <td><details><summary>${esc(summary(r))}</summary><div class="audit-pre">${esc(details(r))}</div></details></td>
+          </tr>`).join("") || '<tr><td colspan="6">No matching changes.</td></tr>';
+      } else {
+        $("lgRows").innerHTML = rows.map(r => `
+          <tr>
+            <td>${when(r.created_at)}</td>
+            <td><b>${esc(r.user_name || r.email || "Unknown")}</b>
+              <div class="sub">${esc(r.event === "failed_login" ? "tried: " + (r.email || "") : (r.user_role || "").replace("_", " "))}</div></td>
+            <td>${r.event === "login" ? '<span class="pill approved">Login</span>'
+                : r.event === "logout" ? '<span class="pill aud">Logout</span>'
+                : '<span class="pill rejected">Failed login</span>'}</td>
+            <td>${esc(r.ip || "—")}</td>
+            <td>${esc(device(r.user_agent))}</td>
+          </tr>`).join("") || '<tr><td colspan="5">No matching logins.</td></tr>';
+      }
+    }
+
+    function setTab(t) {
+      tab = t;
+      const ch = t === "changes";
+      $("tabCh").classList.toggle("off", !ch);
+      $("tabLg").classList.toggle("off", ch);
+      document.querySelectorAll(".ch").forEach(e => e.style.display = ch ? "" : "none");
+      document.querySelectorAll(".lg").forEach(e => e.style.display = ch ? "none" : "");
+      $("chWrap").style.display = ch ? "" : "none";
+      $("lgWrap").style.display = ch ? "none" : "";
+      run(true);
+    }
+
+    function quick(table) { $("fTable").value = table; run(true); }
+
+    function downloadCsv() {
+      if (!rows.length) { showMsg("Nothing to download yet.", false); return; }
+      const q = v => '"' + String(v ?? "").replace(/"/g, '""') + '"';
+      const lines = tab === "changes"
+        ? [["When", "Who", "Role", "Action", "Record", "What", "Student", "Details"].join(",")].concat(rows.map(r =>
+            [when(r.created_at), r.actor_name, r.actor_role, r.action, TABLES[r.table_name] || r.table_name,
+             describe(r), studentMap[r.student_id], details(r).replace(/\n/g, "; ")].map(q).join(",")))
+        : [["When", "Who", "Email", "Event", "IP", "Device"].join(",")].concat(rows.map(r =>
+            [when(r.created_at), r.user_name, r.email, r.event, r.ip, device(r.user_agent)].map(q).join(",")));
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob(["\ufeff" + lines.join("\n")], { type: "text/csv" }));
+      a.download = "audit-" + (tab === "changes" ? "changes" : "logins") + "-" + new Date().toISOString().slice(0, 10) + ".csv";
+      a.click();
+    }
+
+    $("tabCh").addEventListener("click", () => setTab("changes"));
+    $("tabLg").addEventListener("click", () => setTab("logins"));
+    $("goBtn").addEventListener("click", () => run(true));
+    $("moreBtn").addEventListener("click", () => run(false));
+    $("csvBtn").addEventListener("click", downloadCsv);
+    start();
+  </script>
+</body>
+</html>

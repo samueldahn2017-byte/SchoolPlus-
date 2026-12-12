@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SchoolPlus · Parents</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>👨‍👩‍👧 Parents · <span class="school-name">SchoolPlus</span></h1>
+    <button onclick="location.href='dashboard.html'">← Dashboard</button>
+  </header>
+
+  <main>
+    <div class="card">
+      <h3 id="formTitle">Add a parent or guardian</h3>
+      <div class="form-row">
+        <div><label for="pName">Full name *</label><input id="pName"></div>
+        <div><label for="pPhone">Phone *</label><input id="pPhone" placeholder="e.g. 0770 000 000"></div>
+        <div><label for="pAlt">Other phone</label><input id="pAlt"></div>
+        <div><label for="pEmail">Email</label><input id="pEmail" type="email"></div>
+        <div><label for="pJob">Occupation</label><input id="pJob"></div>
+        <div><label for="pAddress">Address / community</label><input id="pAddress"></div>
+        <div><label for="pLogin">Login account</label><select id="pLogin"></select></div>
+        <div class="actions">
+          <button id="saveBtn">Add parent</button>
+          <button id="cancelBtn" class="danger" style="display:none">Cancel</button>
+        </div>
+      </div>
+    </div>
+
+    <input id="search" placeholder="Search by name or phone…" style="margin-top:20px">
+    <p id="msg" class="error"></p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Name</th><th>Phone</th><th>Children</th><th>Login</th><th></th></tr></thead>
+        <tbody id="rows"><tr><td colspan="5">Loading…</td></tr></tbody>
+      </table>
+    </div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+  <script src="config.js"></script>
+  <script>
+    const $ = id => document.getElementById(id);
+    let parents = [], accounts = [], childrenOf = {}, editingId = null;
+
+    async function start() {
+      loadSchoolName();
+      if (!await requireRole(["admin", "registrar"])) return;
+      loadAll();
+    }
+
+    async function loadAll() {
+      const [p, a, links, s] = await Promise.all([
+        db.from("parents").select("id, full_name, phone, alt_phone, email, occupation, address, profile_id").order("full_name"),
+        db.from("profiles").select("id, full_name, email").eq("role", "parent").order("full_name"),
+        db.from("parent_students").select("parent_id, student_id"),
+        db.from("students").select("id, first_name, last_name")
+      ]);
+      if (p.error) { showMsg("Could not load parents: " + p.error.message, false); return; }
+      parents = p.data;
+      accounts = a.data || [];
+
+      // Build a list of children names for each parent
+      const names = {};
+      (s.data || []).forEach(st => names[st.id] = st.first_name + " " + st.last_name);
+      childrenOf = {};
+      (links.data || []).forEach(l => (childrenOf[l.parent_id] = childrenOf[l.parent_id] || []).push(names[l.student_id] || "?"));
+
+      fillLoginOptions();
+      draw();
+    }
+
+    // Parent login accounts not yet used by another parent
+    function fillLoginOptions(selected = "") {
+      const used = parents.filter(p => p.profile_id && p.id !== editingId).map(p => p.profile_id);
+      $("pLogin").innerHTML = '<option value="">— No login yet —</option>' +
+        accounts.filter(a => !used.includes(a.id))
+          .map(a => `<option value="${a.id}" ${a.id === selected ? "selected" : ""}>${esc(a.full_name)} (${esc(a.email)})</option>`).join("");
+    }
+
+    function draw() {
+      const q = $("search").value.toLowerCase();
+      const list = parents.filter(p => (p.full_name + " " + p.phone).toLowerCase().includes(q));
+      $("rows").innerHTML = list.map(p => `
+        <tr>
+          <td><b>${esc(p.full_name)}</b><br><small>${esc(p.occupation || "")}</small></td>
+          <td>${esc(p.phone)}${p.alt_phone ? "<br>" + esc(p.alt_phone) : ""}</td>
+          <td>${(childrenOf[p.id] || []).map(esc).join("<br>") || "—"}</td>
+          <td>${p.profile_id ? "✔" : "—"}</td>
+          <td class="actions">
+            <button class="small" onclick="editParent(${p.id})">Edit</button>
+            <button class="small danger" onclick="removeParent(${p.id})">Delete</button>
+          </td>
+        </tr>`).join("") || '<tr><td colspan="5">No parents yet.</td></tr>';
+    }
+
+    function resetForm() {
+      editingId = null;
+      ["pName","pPhone","pAlt","pEmail","pJob","pAddress"].forEach(id => $(id).value = "");
+      $("formTitle").textContent = "Add a parent or guardian";
+      $("saveBtn").textContent = "Add parent";
+      $("cancelBtn").style.display = "none";
+      fillLoginOptions();
+    }
+
+    function editParent(id) {
+      const p = parents.find(x => x.id === id);
+      editingId = id;
+      $("pName").value = p.full_name;   $("pPhone").value = p.phone;
+      $("pAlt").value = p.alt_phone || ""; $("pEmail").value = p.email || "";
+      $("pJob").value = p.occupation || ""; $("pAddress").value = p.address || "";
+      fillLoginOptions(p.profile_id || "");
+      $("formTitle").textContent = "Edit parent: " + p.full_name;
+      $("saveBtn").textContent = "Save changes";
+      $("cancelBtn").style.display = "";
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+
+    async function saveParent() {
+      const d = {
+        full_name: val("pName"), phone: val("pPhone"), alt_phone: val("pAlt") || null,
+        email: val("pEmail") || null, occupation: val("pJob") || null,
+        address: val("pAddress") || null, profile_id: $("pLogin").value || null
+      };
+      if (!d.full_name || !d.phone) { showMsg("Full name and phone are required.", false); return; }
+
+      const { error } = editingId
+        ? await db.from("parents").update(d).eq("id", editingId)
+        : await db.from("parents").insert(d);
+      if (error) { showMsg("Could not save: " + error.message, false); return; }
+      showMsg(editingId ? "Parent updated ✔" : "Parent added ✔", true);
+      resetForm();
+      loadAll();
+    }
+
+    async function removeParent(id) {
+      if (!confirm("Delete this parent? Their links to children will also be removed (the children stay).")) return;
+      const { error } = await db.from("parents").delete().eq("id", id);
+      if (error) { showMsg("Could not delete: " + error.message, false); return; }
+      showMsg("Parent deleted ✔", true);
+      loadAll();
+    }
+
+    $("saveBtn").addEventListener("click", saveParent);
+    $("cancelBtn").addEventListener("click", resetForm);
+    $("search").addEventListener("input", draw);
+    start();
+  </script>
+</body>
+</html>

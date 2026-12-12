@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SchoolPlus · My Assignments</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>📬 Assignments · <span class="school-name">SchoolPlus</span></h1>
+    <button onclick="location.href='dashboard.html'">← Dashboard</button>
+  </header>
+
+  <main>
+    <div class="card" id="kidCard" style="display:none">
+      <div class="form-row">
+        <div><label for="kid">Student</label><select id="kid"></select></div>
+      </div>
+    </div>
+    <p id="msg" class="error"></p>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Subject</th><th>Assignment</th><th>Due</th><th>Status</th><th>Score</th><th></th></tr></thead>
+        <tbody id="rows"><tr><td colspan="6">Loading…</td></tr></tbody>
+      </table>
+    </div>
+
+    <div class="card" id="detail" style="display:none">
+      <h3 id="dTitle"></h3>
+      <div class="sub" id="dSub"></div>
+      <div class="ann-body" id="dText"></div>
+      <div id="dAttach" style="margin-top:10px"></div>
+      <div id="dGrade"></div>
+      <div id="dForm"></div>
+      <p id="dMsg" class="error"></p>
+    </div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+  <script src="config.js"></script>
+  <script>
+    const $ = id => document.getElementById(id);
+    const BUCKET = "school-files";
+    const MAX_FILE = 10 * 1024 * 1024;
+    let me = null, readOnly = false, items = [], subs = {}, subjectOf = {}, current = null, studentId = null;
+
+    const fmt = t => t ? new Date(t).toLocaleString() : "No due date";
+    const safe = n => n.replace(/[^\w.\-]+/g, "_");
+
+    async function start() {
+      loadSchoolName();
+      me = await requireRole(["student", "parent"]);
+      if (!me) return;
+      readOnly = me.role === "parent";
+
+      let kids = [];
+      if (me.role === "student") {
+        const { data } = await db.from("students").select("id, first_name, last_name").eq("profile_id", me.id);
+        kids = (data || []).map(s => ({ id: s.id, name: s.first_name + " " + s.last_name }));
+      } else {
+        const { data } = await db.from("parent_children").select("student_id, student_name").eq("parent_profile_id", me.id);
+        kids = (data || []).map(k => ({ id: k.student_id, name: k.student_name }));
+        $("kidCard").style.display = "block";
+      }
+      if (!kids.length) {
+        $("rows").innerHTML = "";
+        showMsg(me.role === "student" ? "Your login is not linked to a student record yet. Please contact the school."
+                                      : "No children are linked to your account yet. Please contact the school.", false);
+        return;
+      }
+      $("kid").innerHTML = kids.map(k => `<option value="${k.id}">${esc(k.name)}</option>`).join("");
+      $("kid").addEventListener("change", loadAll);
+      loadAll();
+    }
+
+    async function loadAll() {
+      $("detail").style.display = "none";
+      studentId = Number($("kid").value);
+      const { data: st } = await db.from("students").select("class_id").eq("id", studentId).single();
+      if (!st || !st.class_id) { $("rows").innerHTML = '<tr><td colspan="6">This student is not in a class yet.</td></tr>'; return; }
+
+      const [cs, sb] = await Promise.all([
+        db.from("class_subjects").select("id, subject_id").eq("class_id", st.class_id),
+        db.from("subjects").select("id, name")
+      ]);
+      subjectOf = {};
+      (cs.data || []).forEach(c => subjectOf[c.id] = ((sb.data || []).find(s => s.id === c.subject_id) || {}).name || "?");
+      const csIds = (cs.data || []).map(c => c.id);
+      if (!csIds.length) { $("rows").innerHTML = '<tr><td colspan="6">No assignments yet.</td></tr>'; return; }
+
+      const { data: a, error } = await db.from("assignments")
+        .select("id, class_subject_id, title, instructions, due_at, max_score, file_path, file_name, created_at")
+        .in("class_subject_id", csIds).order("created_at", { ascending: false });
+      if (error) { showMsg("Could not load assignments: " + error.message, false); return; }
+      items = a || [];
+
+      subs = {};
+      if (items.length) {
+        const { data: s } = await db.from("submissions").select("*")
+          .eq("student_id", studentId).in("assignment_id", items.map(x => x.id));
+        (s || []).forEach(x => subs[x.assignment_id] = x);
+      }
+      draw();
+    }
+
+    function statusOf(a) {
+      const s = subs[a.id], due = a.due_at ? new Date(a.due_at) : null;
+      if (s && s.score !== null && s.score !== undefined) return '<span class="pill approved">Graded</span>';
+      if (s && s.submitted_at) return due && new Date(s.submitted_at) > due
+        ? '<span class="pill pending">Submitted late</span>' : '<span class="pill approved">Submitted</span>';
+      return due && due < new Date() ? '<span class="owing">Missing</span>' : "Pending";
+    }
+
+    function draw() {
+      $("rows").innerHTML = items.map(a => {
+        const s = subs[a.id];
+        return `<tr>
+          <td>${esc(subjectOf[a.class_subject_id] || "")}</td>
+          <td><b>${esc(a.title)}</b></td>
+          <td>${fmt(a.due_at)}</td>
+          <td>${statusOf(a)}</td>
+          <td>${s && s.score !== null && s.score !== undefined ? s.score + " / " + a.max_score : "—"}</td>
+          <td><button class="small" onclick="openDetail(${a.id})">Open</button></td>
+        </tr>`;
+      }).join("") || '<tr><td colspan="6">No assignments yet. 🎉</td></tr>';
+    }
+
+    function openDetail(id) {
+      current = items.find(a => a.id === id);
+      const s = subs[id];
+      $("dTitle").textContent = current.title;
+      $("dSub").textContent = (subjectOf[current.class_subject_id] || "") + " · Due: " + fmt(current.due_at) + " · Out of " + current.max_score;
+      $("dText").textContent = current.instructions || "";
+      $("dAttach").innerHTML = current.file_path
+        ? `<button class="small" onclick="openFile('${current.id}', 'att')">📎 ${esc(current.file_name || "Attachment")}</button>` : "";
+
+      const graded = s && s.score !== null && s.score !== undefined;
+      $("dGrade").innerHTML = graded
+        ? `<div class="notice" style="margin-top:14px"><b>Score: ${s.score} / ${current.max_score}</b>
+           ${s.feedback ? `<div class="ann-body">${esc(s.feedback)}</div>` : ""}</div>` : "";
+
+      if (!readOnly && !graded) {
+        $("dForm").innerHTML = `
+          <h3 style="margin-top:16px">${s && s.submitted_at ? "Replace your submission" : "Submit your work"}</h3>
+          <label for="ansText">Your answer (optional if you attach a file)</label>
+          <textarea id="ansText" rows="4">${esc((s && s.answer_text) || "")}</textarea>
+          <label for="ansFile">Attach a file (photo, PDF or Word, max 10 MB)</label>
+          <input id="ansFile" type="file">
+          ${s && s.file_path ? `<div class="sub" style="margin-top:6px">Current file: ${esc(s.file_name || "")}
+            (choose a new file to replace it)</div>` : ""}
+          <button id="submitBtn" onclick="submitWork()">${s && s.submitted_at ? "Resubmit" : "Submit"}</button>`;
+      } else {
+        $("dForm").innerHTML = s && (s.file_path || s.answer_text) ? `
+          <h3 style="margin-top:16px">${readOnly ? "Submitted work" : "Your submission"}</h3>
+          ${s.file_path ? `<button class="small" onclick="openFile('${s.id}', 'sub')">📎 ${esc(s.file_name || "File")}</button>` : ""}
+          ${s.answer_text ? `<div class="ann-body">${esc(s.answer_text)}</div>` : ""}` : "";
+      }
+      showMsg("", true, "dMsg");
+      $("detail").style.display = "block";
+      $("detail").scrollIntoView({ behavior: "smooth" });
+    }
+
+    async function openFile(id, kind) {
+      const path = kind === "att" ? current.file_path : subs[current.id].file_path;
+      const { data, error } = await db.storage.from(BUCKET).createSignedUrl(path, 120);
+      if (error) { showMsg("Could not open the file: " + error.message, false, "dMsg"); return; }
+      const a = document.createElement("a");
+      a.href = data.signedUrl; a.target = "_blank"; a.rel = "noopener";
+      a.click();
+    }
+
+    async function submitWork() {
+      const text = $("ansText").value.trim(), file = $("ansFile").files[0], old = subs[current.id];
+      if (!text && !file && !(old && old.file_path)) { showMsg("Type an answer or choose a file.", false, "dMsg"); return; }
+      if (file && file.size > MAX_FILE) { showMsg("The file is bigger than 10 MB. Please choose a smaller one.", false, "dMsg"); return; }
+      if (current.due_at && new Date(current.due_at) < new Date() &&
+          !confirm("The due date has passed. Your work will be marked late. Submit anyway?")) return;
+
+      $("submitBtn").disabled = true; $("submitBtn").textContent = "Submitting…";
+      let path = old ? old.file_path : null, fname = old ? old.file_name : null;
+      if (file) {
+        const newPath = `sub/${studentId}/${current.id}/${Date.now()}-${safe(file.name)}`;
+        const up = await db.storage.from(BUCKET).upload(newPath, file);
+        if (up.error) {
+          $("submitBtn").disabled = false; $("submitBtn").textContent = "Submit";
+          showMsg("The file could not be uploaded: " + up.error.message, false, "dMsg"); return;
+        }
+        path = newPath; fname = file.name;
+      }
+
+      const { error } = await db.from("submissions").upsert({
+        assignment_id: current.id, student_id: studentId, answer_text: text || null,
+        file_path: path, file_name: fname, submitted_at: new Date().toISOString()
+      }, { onConflict: "assignment_id,student_id" });
+      if (error) {
+        $("submitBtn").disabled = false; $("submitBtn").textContent = "Submit";
+        showMsg("Could not submit: " + error.message, false, "dMsg"); return;
+      }
+      if (file && old && old.file_path && old.file_path !== path) await db.storage.from(BUCKET).remove([old.file_path]);
+
+      showMsg("Submitted ✔ Your teacher can now see your work.", true);
+      await loadAll();
+      openDetail(current.id);
+      showMsg("Submitted ✔ Your teacher can now see your work.", true, "dMsg");
+    }
+
+    start();
+  </script>
+</body>
+</html>

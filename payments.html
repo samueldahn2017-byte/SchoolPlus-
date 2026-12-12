@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SchoolPlus · Payments</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>💳 Payments · <span class="school-name">SchoolPlus</span></h1>
+    <button onclick="location.href='dashboard.html'">← Dashboard</button>
+  </header>
+
+  <main>
+    <div class="card">
+      <div class="form-row">
+        <div><label for="find">Find student</label><input id="find" placeholder="Type a name or student number…"></div>
+        <div><label for="pick">Student</label><select id="pick"></select></div>
+        <div><button id="openBtn">Open account</button></div>
+      </div>
+    </div>
+    <p id="msg" class="error"></p>
+
+    <div id="account" style="display:none">
+      <div class="child-card">
+        <h3 id="aName"></h3>
+        <div class="sub" id="aSub"></div>
+        <div class="stats">
+          <div class="stat"><div class="label">Billed</div><div class="value" id="sBilled"></div></div>
+          <div class="stat"><div class="label">Discounts</div><div class="value" id="sDisc"></div></div>
+          <div class="stat"><div class="label">Paid</div><div class="value" id="sPaid"></div></div>
+          <div class="stat"><div class="label">Balance</div><div class="value" id="sBal"></div></div>
+        </div>
+      </div>
+
+      <div class="card edit-only">
+        <h3>Record a payment</h3>
+        <div class="form-row">
+          <div><label for="pAmount">Amount</label><input id="pAmount" type="number" min="0" step="0.01"></div>
+          <div><label for="pMethod">Method</label>
+            <select id="pMethod">
+              <option value="cash">Cash</option><option value="mobile_money">Mobile money</option>
+              <option value="bank">Bank</option><option value="cheque">Cheque</option>
+            </select></div>
+          <div><label for="pRef">Reference (MoMo / bank)</label><input id="pRef"></div>
+          <div><label for="pDate">Date</label><input id="pDate" type="date"></div>
+          <div><button id="payBtn">Save payment</button></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Invoices</h3>
+        <div class="table-wrap">
+          <table><thead><tr><th>Item</th><th>Amount</th><th>Due</th></tr></thead><tbody id="invRows"></tbody></table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Payments</h3>
+        <div class="table-wrap">
+          <table><thead><tr><th>Date</th><th>Receipt</th><th>Method</th><th>Amount</th><th></th></tr></thead><tbody id="payRows"></tbody></table>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Students owing</h3>
+      <div class="form-row"><div><select id="oweClass"></select></div></div>
+      <p class="summary" id="oweTotal" style="margin-top:8px"></p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Student</th><th>Class</th><th>Billed</th><th>Paid</th><th>Balance</th><th></th></tr></thead>
+          <tbody id="oweRows"></tbody>
+        </table>
+      </div>
+    </div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+  <script src="config.js"></script>
+  <script>
+    const $ = id => document.getElementById(id);
+    let me = null, students = [], classes = [], balances = [], current = null, canEdit = false;
+
+    async function start() {
+      loadSchoolName();
+      me = await requireRole(["accountant", "admin", "principal"]);
+      if (!me) return;
+      canEdit = me.role !== "principal";
+      if (!canEdit) document.querySelectorAll(".edit-only").forEach(e => e.style.display = "none");
+      $("pDate").value = new Date().toISOString().slice(0, 10);
+
+      const [s, c] = await Promise.all([
+        db.from("students").select("id, student_number, first_name, last_name, class_id").order("last_name").order("first_name"),
+        db.from("classes").select("id, name").order("grade_level").order("section")
+      ]);
+      students = s.data || [];
+      classes = c.data || [];
+      $("oweClass").innerHTML = '<option value="">All classes</option>' +
+        classes.map(x => `<option value="${x.id}">${esc(x.name)}</option>`).join("");
+      fillPick();
+      refreshBalances();
+    }
+
+    function className(id) { return (classes.find(c => c.id === id) || {}).name || "—"; }
+    function nameOf(s) { return s.first_name + " " + s.last_name; }
+
+    function fillPick() {
+      const q = val("find").toLowerCase();
+      const list = students.filter(s => (nameOf(s) + " " + s.student_number).toLowerCase().includes(q)).slice(0, 50);
+      $("pick").innerHTML = list.map(s =>
+        `<option value="${s.id}">${esc(nameOf(s))} · ${esc(s.student_number)} · ${esc(className(s.class_id))}</option>`).join("")
+        || '<option value="">No match</option>';
+    }
+
+    async function refreshBalances() {
+      const { data } = await db.from("student_balances")
+        .select("student_id, total_billed, total_discounts, total_paid, balance");
+      balances = data || [];
+      drawOwing();
+    }
+
+    function drawOwing() {
+      const cls = Number($("oweClass").value);
+      const list = balances.filter(b => Number(b.balance) > 0)
+        .map(b => ({ ...b, st: students.find(s => s.id === b.student_id) }))
+        .filter(x => x.st && (!cls || x.st.class_id === cls))
+        .sort((a, b) => b.balance - a.balance);
+      const total = list.reduce((s, x) => s + Number(x.balance), 0);
+      $("oweTotal").textContent = `${list.length} student(s) owing · Total outstanding ${formatMoney(total)}`;
+      $("oweRows").innerHTML = list.map(x => `
+        <tr>
+          <td><b>${esc(nameOf(x.st))}</b><div class="sub">${esc(x.st.student_number)}</div></td>
+          <td>${esc(className(x.st.class_id))}</td>
+          <td>${formatMoney(x.total_billed - x.total_discounts)}</td>
+          <td>${formatMoney(x.total_paid)}</td>
+          <td class="owing">${formatMoney(x.balance)}</td>
+          <td><button class="small" onclick="openAccount(${x.student_id})">Open</button></td>
+        </tr>`).join("") || '<tr><td colspan="6">No one is owing. 🎉</td></tr>';
+    }
+
+    async function openAccount(id) {
+      id = id || Number($("pick").value);
+      if (!id) { showMsg("Choose a student.", false); return; }
+      showMsg("", true);
+      current = students.find(s => s.id === id);
+
+      const [inv, pay, bal] = await Promise.all([
+        db.from("invoices").select("description, amount, due_date").eq("student_id", id).order("created_at"),
+        db.from("payments").select("id, amount, method, reference, receipt_number, paid_on")
+          .eq("student_id", id).order("paid_on", { ascending: false }),
+        db.from("student_balances").select("total_billed, total_discounts, total_paid, balance")
+          .eq("student_id", id).maybeSingle()
+      ]);
+      current.bal = bal.data || {};
+      current.payments = pay.data || [];
+
+      $("aName").textContent = nameOf(current);
+      $("aSub").textContent = className(current.class_id) + " · No. " + current.student_number;
+      $("sBilled").textContent = formatMoney(current.bal.total_billed);
+      $("sDisc").textContent = formatMoney(current.bal.total_discounts);
+      $("sPaid").textContent = formatMoney(current.bal.total_paid);
+      $("sBal").textContent = formatMoney(current.bal.balance);
+      $("sBal").className = "value" + (Number(current.bal.balance) > 0 ? " owing" : "");
+
+      $("invRows").innerHTML = (inv.data || []).map(i => `
+        <tr><td>${esc(i.description)}</td><td>${formatMoney(i.amount)}</td><td>${esc(i.due_date || "—")}</td></tr>`).join("")
+        || '<tr><td colspan="3">No invoices yet. Bill this student\'s level on the Fees page.</td></tr>';
+
+      $("payRows").innerHTML = current.payments.map(p => `
+        <tr>
+          <td>${esc(p.paid_on)}</td>
+          <td>${esc(p.receipt_number)}</td>
+          <td>${esc(p.method.replace("_", " "))}${p.reference ? "<div class='sub'>" + esc(p.reference) + "</div>" : ""}</td>
+          <td>${formatMoney(p.amount)}</td>
+          <td><button class="small" onclick="printReceipt(${p.id})">Receipt</button></td>
+        </tr>`).join("") || '<tr><td colspan="5">No payments yet.</td></tr>';
+
+      $("account").style.display = "block";
+      $("account").scrollIntoView({ behavior: "smooth" });
+    }
+
+    async function savePayment() {
+      const amount = Number(val("pAmount"));
+      if (!(amount > 0)) { showMsg("Enter an amount greater than 0.", false); return; }
+
+      $("payBtn").disabled = true;
+      const { data, error } = await db.from("payments").insert({
+        student_id: current.id, amount: amount, method: $("pMethod").value,
+        reference: val("pRef") || null, paid_on: val("pDate") || null, received_by: me.id
+      }).select().single();
+      $("payBtn").disabled = false;
+      if (error) { showMsg("Could not save payment: " + error.message, false); return; }
+
+      showMsg(`Payment saved ✔ Receipt ${data.receipt_number}`, true);
+      $("pAmount").value = ""; $("pRef").value = "";
+      await openAccount(current.id);
+      refreshBalances();
+      if (confirm("Payment saved. Print the receipt now?")) printReceipt(data.id);
+    }
+
+    function printReceipt(pid) {
+      const p = current.payments.find(x => x.id === pid);
+      if (!p) return;
+      const school = document.querySelector(".school-name").textContent;
+      const w = window.open("", "_blank", "width=420,height=640");
+      w.document.write(`<html><head><title>Receipt ${esc(p.receipt_number)}</title>
+        <style>
+          body { font-family: Arial, sans-serif; padding: 20px; max-width: 360px; margin: auto; }
+          h2 { text-align: center; margin: 0; } .c { text-align: center; color: #555; font-size: 13px; }
+          table { width: 100%; margin-top: 14px; border-collapse: collapse; }
+          td { padding: 6px 0; border-bottom: 1px dashed #ccc; font-size: 14px; }
+          td:last-child { text-align: right; font-weight: bold; }
+          .sig { margin-top: 40px; border-top: 1px solid #000; text-align: center; font-size: 12px; padding-top: 4px; }
+        </style></head><body>
+        <h2>${esc(school)}</h2><p class="c">OFFICIAL RECEIPT</p>
+        <table>
+          <tr><td>Receipt No.</td><td>${esc(p.receipt_number)}</td></tr>
+          <tr><td>Date</td><td>${esc(p.paid_on)}</td></tr>
+          <tr><td>Student</td><td>${esc(nameOf(current))}</td></tr>
+          <tr><td>Student No.</td><td>${esc(current.student_number)}</td></tr>
+          <tr><td>Class</td><td>${esc(className(current.class_id))}</td></tr>
+          <tr><td>Amount paid</td><td>${formatMoney(p.amount)}</td></tr>
+          <tr><td>Method</td><td>${esc(p.method.replace("_", " "))}</td></tr>
+          ${p.reference ? `<tr><td>Reference</td><td>${esc(p.reference)}</td></tr>` : ""}
+          <tr><td>Balance (as of today)</td><td>${formatMoney(current.bal.balance)}</td></tr>
+          <tr><td>Received by</td><td>${esc(me.name)}</td></tr>
+        </table>
+        <div class="sig">Signature &amp; stamp</div>
+        <div style="text-align:center;margin:16px">
+        <button onclick="window.print()" style="padding:10px 22px;background:#1e3a8a;color:#fff;border:none;border-radius:8px;font-size:15px;cursor:pointer">🖨️ Print / Save as PDF</button>
+        <button onclick="window.close()" style="padding:10px 22px;margin-left:8px;border:1px solid #ccc;border-radius:8px;font-size:15px;cursor:pointer">Close</button>
+      </div>
+      <style>@media print { button { display:none; } }</style>
+        </body></html>`);
+      w.document.close();
+    }
+
+    $("find").addEventListener("input", fillPick);
+    $("openBtn").addEventListener("click", () => openAccount());
+    $("payBtn").addEventListener("click", savePayment);
+    $("oweClass").addEventListener("change", drawOwing);
+    start();
+  </script>
+</body>
+</html>

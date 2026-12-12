@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SchoolPlus · Messages</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>✉️ Messages · <span class="school-name">SchoolPlus</span></h1>
+    <button onclick="location.href='dashboard.html'">← Dashboard</button>
+  </header>
+
+  <main>
+    <div class="card">
+      <h3>New message</h3>
+      <div class="form-row">
+        <div><label for="who">Find person</label><input id="who" placeholder="Type a name…"></div>
+        <div><label for="to">To *</label><select id="to"></select></div>
+        <div><label for="subj">Subject</label><input id="subj"></div>
+      </div>
+      <label for="body">Message *</label>
+      <textarea id="body" rows="4"></textarea>
+      <button id="sendBtn">Send message</button>
+    </div>
+    <p id="msg" class="error"></p>
+
+    <div class="actions" style="margin-top:14px">
+      <button class="small" id="tabIn">Inbox</button>
+      <button class="small" id="tabOut">Sent</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th></th><th id="whoCol">From</th><th>Subject</th><th>Date</th><th></th></tr></thead>
+        <tbody id="rows"><tr><td colspan="5">Loading…</td></tr></tbody>
+      </table>
+    </div>
+
+    <div class="card" id="detail" style="display:none">
+      <h3 id="dSubject"></h3>
+      <div class="sub" id="dMeta"></div>
+      <div class="ann-body" id="dBody"></div>
+      <div class="actions" style="margin-top:12px"><button class="small" id="replyBtn">Reply</button></div>
+    </div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+  <script src="config.js"></script>
+  <script>
+    const $ = id => document.getElementById(id);
+    const GROUPS = { principal: "Principal", vice_principal: "Vice principal", admin: "Admin", registrar: "Registrar",
+      accountant: "Accountant", teacher: "Teachers", parent: "Parents", student: "Students",
+      librarian: "Librarian", nurse: "Nurse", staff: "Staff" };
+    let me = null, contacts = [], msgs = [], tab = "in", current = null;
+
+    async function start() {
+      loadSchoolName();
+      me = await requireRole(["admin","principal","vice_principal","registrar","accountant","teacher",
+                              "librarian","nurse","staff","student","parent"]);
+      if (!me) return;
+      const { data, error } = await db.rpc("message_contacts");
+      if (error) { showMsg("Could not load your contacts: " + error.message, false); }
+      contacts = data || [];
+      fillTo();
+      load();
+    }
+
+    function fillTo(selected) {
+      const q = val("who").toLowerCase();
+      const list = contacts.filter(c => c.contact_name.toLowerCase().includes(q));
+      const roles = Object.keys(GROUPS).filter(r => list.some(c => c.contact_role === r));
+      $("to").innerHTML = roles.map(r => `<optgroup label="${GROUPS[r]}">` +
+        list.filter(c => c.contact_role === r).sort((a, b) => a.contact_name.localeCompare(b.contact_name))
+          .map(c => `<option value="${c.contact_id}">${esc(c.contact_name)}</option>`).join("") + "</optgroup>").join("")
+        || '<option value="">No one found</option>';
+      if (selected) $("to").value = selected;
+    }
+
+    async function load() {
+      const { data, error } = await db.from("messages")
+        .select("id, sender_id, recipient_id, sender_name, recipient_name, subject, body, sent_at, read_at")
+        .or(`sender_id.eq.${me.id},recipient_id.eq.${me.id}`)
+        .order("sent_at", { ascending: false }).limit(150);
+      if (error) { showMsg("Could not load messages: " + error.message, false); return; }
+      msgs = data || [];
+      draw();
+    }
+
+    function draw() {
+      const inbox = msgs.filter(m => m.recipient_id === me.id);
+      const unread = inbox.filter(m => !m.read_at).length;
+      $("tabIn").textContent = "Inbox" + (unread ? ` (${unread})` : "");
+      $("tabIn").style.opacity = tab === "in" ? 1 : .55;
+      $("tabOut").style.opacity = tab === "out" ? 1 : .55;
+      $("whoCol").textContent = tab === "in" ? "From" : "To";
+
+      const list = tab === "in" ? inbox : msgs.filter(m => m.sender_id === me.id);
+      $("rows").innerHTML = list.map(m => {
+        const bold = tab === "in" && !m.read_at;
+        return `<tr style="${bold ? "font-weight:700" : ""}">
+          <td>${bold ? "🟣" : ""}</td>
+          <td>${esc(tab === "in" ? m.sender_name : m.recipient_name)}</td>
+          <td>${esc(m.subject || "(no subject)")}</td>
+          <td>${new Date(m.sent_at).toLocaleString()}</td>
+          <td><button class="small" onclick="openMsg(${m.id})">Open</button></td>
+        </tr>`;
+      }).join("") || `<tr><td colspan="5">${tab === "in" ? "Your inbox is empty." : "You have not sent any messages."}</td></tr>`;
+    }
+
+    async function openMsg(id) {
+      current = msgs.find(m => m.id === id);
+      $("dSubject").textContent = current.subject || "(no subject)";
+      $("dMeta").textContent = (tab === "in" ? "From " + current.sender_name : "To " + current.recipient_name) +
+        " · " + new Date(current.sent_at).toLocaleString();
+      $("dBody").textContent = current.body;
+      $("replyBtn").style.display = tab === "in" ? "" : "none";
+      $("detail").style.display = "block";
+      $("detail").scrollIntoView({ behavior: "smooth" });
+
+      if (tab === "in" && !current.read_at) {
+        const now = new Date().toISOString();
+        const { error } = await db.from("messages").update({ read_at: now }).eq("id", id);
+        if (!error) { current.read_at = now; draw(); }
+      }
+    }
+
+    async function send() {
+      const to = $("to").value, body = $("body").value.trim();
+      if (!to || !body) { showMsg("Choose who to write to and type your message.", false); return; }
+      $("sendBtn").disabled = true;
+      const { error } = await db.from("messages").insert({
+        sender_id: me.id, recipient_id: to, subject: val("subj") || null, body: body
+      });
+      $("sendBtn").disabled = false;
+      if (error) { showMsg("Could not send: " + error.message, false); return; }
+      showMsg("Message sent ✔", true);
+      $("subj").value = ""; $("body").value = "";
+      tab = "out";
+      load();
+    }
+
+    $("replyBtn").addEventListener("click", () => {
+      $("who").value = "";
+      fillTo(current.sender_id);
+      const s = current.subject || "";
+      $("subj").value = /^re:/i.test(s) ? s : "Re: " + s;
+      $("body").focus();
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    });
+    $("who").addEventListener("input", () => fillTo());
+    $("sendBtn").addEventListener("click", send);
+    $("tabIn").addEventListener("click", () => { tab = "in"; $("detail").style.display = "none"; draw(); });
+    $("tabOut").addEventListener("click", () => { tab = "out"; $("detail").style.display = "none"; draw(); });
+    start();
+  </script>
+</body>
+</html>

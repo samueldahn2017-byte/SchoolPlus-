@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SchoolPlus · Search</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>🔎 Search · <span class="school-name">SchoolPlus</span></h1>
+    <button onclick="location.href='dashboard.html'">← Dashboard</button>
+  </header>
+
+  <main>
+    <form class="card" id="form">
+      <label for="sq">Search anything</label>
+      <input id="sq" type="search" placeholder="Name, student number, phone, email, receipt number, book, file name…" autocomplete="off">
+      <button type="submit">Search</button>
+      <p class="sub" style="margin-top:8px">You only see results you are allowed to open.</p>
+    </form>
+    <p id="msg" class="error"></p>
+    <p class="summary" id="count"></p>
+    <div id="results"></div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+  <script src="config.js"></script>
+  <script>
+    const $ = id => document.getElementById(id);
+    const ORDER = ["Student", "Parent", "User", "Staff record", "Class", "Subject", "Payment", "Expense",
+                   "Book", "Assignment", "Document", "Announcement", "Discipline"];
+    const LABEL = { Student: "Students", Parent: "Parents", User: "Users", "Staff record": "Staff records",
+      Class: "Classes", Subject: "Subjects", Payment: "Payments", Expense: "Expenses", Book: "Books",
+      Assignment: "Assignments", Document: "Documents and files", Announcement: "Announcements", Discipline: "Discipline" };
+    let me = null, allowed = new Set();
+
+    async function start() {
+      loadSchoolName();
+      me = await requireRole(SEARCH_ROLES);
+      if (!me) return;
+      allowed = new Set((MENUS[me.role] || []).map(n => pageFor(me.role, n)).filter(Boolean));
+      const q = new URLSearchParams(location.search).get("q") || "";
+      $("sq").value = q;
+      if (q) run(q); else $("sq").focus();
+    }
+
+    async function run(q) {
+      q = q.trim();
+      if (q.length < 2) { showMsg("Type at least 2 letters.", false); return; }
+      showMsg("", true);
+      $("results").innerHTML = "<p>Searching…</p>";
+      history.replaceState(null, "", "search.html?q=" + encodeURIComponent(q));
+
+      const { data, error } = await db.rpc("global_search", { q: q, lim: 25 });
+      if (error) { $("results").innerHTML = ""; showMsg("Search failed: " + error.message, false); return; }
+
+      $("count").textContent = data.length ? data.length + " result" + (data.length === 1 ? "" : "s") : "";
+      if (!data.length) { $("results").innerHTML = '<div class="notice">Nothing found for “' + esc(q) + '”.</div>'; return; }
+
+      $("results").innerHTML = ORDER.filter(k => data.some(r => r.r_kind === k)).map(kind => {
+        const list = data.filter(r => r.r_kind === kind);
+        return `<div class="card result-group"><h3>${LABEL[kind]} (${list.length}${list.length === 25 ? "+" : ""})</h3>` +
+          list.map(r => {
+            const inner = `<b>${esc(r.r_title)}</b><div class="sub">${esc(r.r_subtitle || "")}</div>`;
+            if (!allowed.has(r.r_page)) return `<div class="result-item">${inner}</div>`;
+            const href = r.r_page + (r.r_q ? "?q=" + encodeURIComponent(r.r_q) : "");
+            return `<a class="result-item" href="${esc(href)}">${inner}</a>`;
+          }).join("") +
+          (list.length === 25 ? '<p class="sub" style="margin-top:8px">Showing the first 25. Type more of the name to narrow it down.</p>' : "") +
+          "</div>";
+      }).join("");
+    }
+
+    $("form").addEventListener("submit", e => { e.preventDefault(); run($("sq").value); });
+    start();
+  </script>
+</body>
+</html>

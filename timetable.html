@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SchoolPlus · Timetable</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>🗓️ Timetable · <span class="school-name">SchoolPlus</span></h1>
+    <button onclick="location.href='dashboard.html'">← Dashboard</button>
+  </header>
+
+  <main>
+    <div class="only-print">
+      <div class="print-head">
+        <div class="ph-logo school-logo"></div>
+        <div class="ph-text">
+          <h2 class="school-name">SchoolPlus</h2>
+          <div class="ph-motto school-motto"></div>
+          <div class="ph-contact school-contact"></div>
+        </div>
+      </div>
+      <div class="ph-band" id="ttTitle">TIMETABLE</div>
+    </div>
+
+    <div class="card no-print">
+      <div class="form-row">
+        <div><label for="view">Show timetable for</label><select id="view"></select></div>
+      </div>
+    </div>
+    <p id="msg" class="error no-print"></p>
+
+    <div class="card no-print" id="editCard" style="display:none">
+      <h3>Add a lesson to <span id="editClass"></span></h3>
+      <div class="form-row">
+        <div><label for="tSubject">Subject</label><select id="tSubject"></select></div>
+        <div><label for="tDay">Day</label><select id="tDay"></select></div>
+        <div><label for="tStart">Starts</label><input id="tStart" type="time" value="08:00"></div>
+        <div><label for="tEnd">Ends</label><input id="tEnd" type="time" value="08:45"></div>
+        <div><label for="tRoom">Room</label><input id="tRoom"></div>
+        <div><button id="addBtn">Add lesson</button></div>
+      </div>
+    </div>
+
+    <div class="table-wrap" style="margin-top:16px">
+      <table class="tt">
+        <thead><tr><th>Time</th><th>Monday</th><th>Tuesday</th><th>Wednesday</th><th>Thursday</th><th>Friday</th></tr></thead>
+        <tbody id="grid"><tr><td colspan="6">Loading…</td></tr></tbody>
+      </table>
+    </div>
+    <button class="no-print" onclick="window.print()" style="background:#475569">🖨️ Print timetable</button>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+  <script src="config.js"></script>
+  <script>
+    const $ = id => document.getElementById(id);
+    const DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"];
+    let me = null, classes = [], cs = [], subjects = [], tt = [], teachers = [], canEdit = false;
+
+    async function start() {
+      loadSchoolName();
+      me = await requireRole(["admin","principal","vice_principal","registrar","accountant","teacher",
+                              "librarian","nurse","staff","student","parent"]);
+      if (!me) return;
+      canEdit = me.role === "admin" || me.role === "vice_principal";
+      const isStaff = !["student", "parent"].includes(me.role);
+
+      const [c, k, s, p] = await Promise.all([
+        db.from("classes").select("id, name").order("grade_level").order("section"),
+        db.from("class_subjects").select("id, class_id, subject_id, teacher_id"),
+        db.from("subjects").select("id, name"),
+        isStaff ? db.from("profiles").select("id, full_name").eq("role", "teacher") : Promise.resolve({ data: [] })
+      ]);
+      classes = c.data || []; cs = k.data || []; subjects = s.data || []; teachers = p.data || [];
+      await loadTT();
+
+      // Which timetables this person can choose
+      const options = [];
+      if (me.role === "student") {
+        const { data } = await db.from("students").select("class_id").eq("profile_id", me.id).maybeSingle();
+        if (data && data.class_id) options.push(["class:" + data.class_id, className(data.class_id)]);
+      } else if (me.role === "parent") {
+        const { data: kids } = await db.from("parent_children").select("student_id, student_name").eq("parent_profile_id", me.id);
+        if (kids && kids.length) {
+          const { data: st } = await db.from("students").select("id, class_id").in("id", kids.map(x => x.student_id));
+          kids.forEach(x => {
+            const one = (st || []).find(y => y.id === x.student_id);
+            if (one && one.class_id) options.push(["class:" + one.class_id, x.student_name + " · " + className(one.class_id)]);
+          });
+        }
+      } else {
+        if (me.role === "teacher") options.push(["me", "My timetable"]);
+        classes.forEach(x => options.push(["class:" + x.id, x.name]));
+      }
+      if (!options.length) { showMsg("There is no timetable to show yet.", false); $("grid").innerHTML = ""; return; }
+
+      $("view").innerHTML = options.map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join("");
+      $("tDay").innerHTML = DAYS.map((d, i) => `<option value="${i + 1}">${d}</option>`).join("");
+      show();
+    }
+
+    async function loadTT() {
+      const { data } = await db.from("timetable").select("id, class_subject_id, day_of_week, start_time, end_time, room");
+      tt = data || [];
+    }
+
+    function csById(id) { return cs.find(x => x.id === id) || {}; }
+    function className(id) { return (classes.find(x => x.id === id) || {}).name || "?"; }
+    function subjectName(id) { return (subjects.find(x => x.id === id) || {}).name || "?"; }
+    function teacherName(id) { return (teachers.find(x => x.id === id) || {}).full_name || ""; }
+    function hm(t) { return (t || "").slice(0, 5); }
+
+    function show() {
+      const v = $("view").value;
+      const teacherView = v === "me";
+      const classId = teacherView ? null : Number(v.split(":")[1]);
+      const entries = tt.filter(e => teacherView
+        ? csById(e.class_subject_id).teacher_id === me.id
+        : csById(e.class_subject_id).class_id === classId);
+
+      $("ttTitle").textContent = "TIMETABLE · " + (teacherView ? me.name : className(classId));
+
+      if (canEdit && !teacherView) {
+        $("editCard").style.display = "block";
+        $("editClass").textContent = className(classId);
+        const mine = cs.filter(x => x.class_id === classId);
+        $("tSubject").innerHTML = mine.length
+          ? mine.map(x => `<option value="${x.id}">${esc(subjectName(x.subject_id))}${x.teacher_id ? " · " + esc(teacherName(x.teacher_id)) : ""}</option>`).join("")
+          : '<option value="">No subjects assigned to this class yet</option>';
+      } else {
+        $("editCard").style.display = "none";
+      }
+
+      const slots = [...new Set(entries.map(e => hm(e.start_time) + "-" + hm(e.end_time)))].sort();
+      $("grid").innerHTML = slots.map(slot => {
+        const [st, en] = slot.split("-");
+        return `<tr><td><b>${st}</b><div class="sub">${en}</div></td>` + DAYS.map((d, i) => {
+          const here = entries.filter(e => e.day_of_week === i + 1 && hm(e.start_time) === st && hm(e.end_time) === en);
+          return "<td>" + here.map(e => {
+            const k = csById(e.class_subject_id);
+            const extra = teacherView ? className(k.class_id) : teacherName(k.teacher_id);
+            return `<div class="slot"><b>${esc(subjectName(k.subject_id))}</b>
+              ${extra ? esc(extra) + "<br>" : ""}${e.room ? "Room: " + esc(e.room) : ""}
+              ${canEdit && !teacherView ? `<br><button class="danger no-print" onclick="removeLesson(${e.id})">Remove</button>` : ""}</div>`;
+          }).join("") + "</td>";
+        }).join("") + "</tr>";
+      }).join("") || `<tr><td colspan="6">No lessons on this timetable yet.${canEdit && !teacherView ? " Add them above." : ""}</td></tr>`;
+    }
+
+    async function addLesson() {
+      const csId = Number($("tSubject").value), day = Number($("tDay").value);
+      const s = $("tStart").value, e = $("tEnd").value;
+      if (!csId) { showMsg("Choose a subject. If the list is empty, assign subjects on the Classes page first.", false); return; }
+      if (!s || !e || e <= s) { showMsg("The end time must be after the start time.", false); return; }
+
+      // Stop clashes: same class, or same teacher, at overlapping times
+      const mine = csById(csId);
+      const clash = tt.find(x => {
+        const o = csById(x.class_subject_id);
+        return x.day_of_week === day && hm(x.start_time) < e && hm(x.end_time) > s &&
+               (o.class_id === mine.class_id || (mine.teacher_id && o.teacher_id === mine.teacher_id));
+      });
+      if (clash) {
+        const o = csById(clash.class_subject_id);
+        showMsg(o.class_id === mine.class_id
+          ? `Clash: this class already has ${subjectName(o.subject_id)} at ${hm(clash.start_time)}–${hm(clash.end_time)}.`
+          : `Clash: ${teacherName(mine.teacher_id) || "this teacher"} is already teaching ${className(o.class_id)} at that time.`, false);
+        return;
+      }
+
+      const { error } = await db.from("timetable").insert({
+        class_subject_id: csId, day_of_week: day, start_time: s, end_time: e, room: val("tRoom") || null
+      });
+      if (error) { showMsg("Could not add lesson: " + error.message, false); return; }
+      showMsg("Lesson added ✔", true);
+
+      // Move the times forward for the next lesson
+      const [h, m] = e.split(":").map(Number);
+      const next = new Date(2000, 0, 1, h, m + 45);
+      $("tStart").value = e;
+      $("tEnd").value = String(next.getHours()).padStart(2, "0") + ":" + String(next.getMinutes()).padStart(2, "0");
+      await loadTT();
+      show();
+    }
+
+    async function removeLesson(id) {
+      if (!confirm("Remove this lesson from the timetable?")) return;
+      const { error } = await db.from("timetable").delete().eq("id", id);
+      if (error) { showMsg("Could not remove: " + error.message, false); return; }
+      await loadTT();
+      show();
+    }
+
+    $("view").addEventListener("change", show);
+    $("addBtn").addEventListener("click", addLesson);
+    start();
+  </script>
+</body>
+</html>

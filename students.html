@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SchoolPlus · Students</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>🧑‍🎓 Students · <span class="school-name">SchoolPlus</span></h1>
+    <button onclick="location.href='dashboard.html'">← Dashboard</button>
+  </header>
+
+  <main>
+    <div class="card">
+      <h3 id="formTitle">Register a student</h3>
+      <div class="form-row">
+        <div><label for="sNumber">Student number *</label><input id="sNumber"></div>
+        <div><label for="sFirst">First name *</label><input id="sFirst"></div>
+        <div><label for="sMiddle">Middle name</label><input id="sMiddle"></div>
+        <div><label for="sLast">Last name *</label><input id="sLast"></div>
+        <div><label for="sGender">Gender</label>
+          <select id="sGender"><option value="">—</option><option>Male</option><option>Female</option></select></div>
+        <div><label for="sDob">Date of birth</label><input id="sDob" type="date"></div>
+        <div><label for="sClass">Class</label><select id="sClass"></select></div>
+        <div><label for="sCounty">County</label><select id="sCounty"></select></div>
+        <div><label for="sAddress">Address / community</label><input id="sAddress"></div>
+        <div><label for="sAdmitted">Admission date</label><input id="sAdmitted" type="date"></div>
+        <div><label for="sLogin">Student login</label><select id="sLogin"></select></div>
+        <div><label for="sStatus">Status</label>
+          <select id="sStatus">
+            <option value="active">Active</option><option value="suspended">Suspended</option>
+            <option value="transferred">Transferred</option><option value="withdrawn">Withdrawn</option>
+            <option value="graduated">Graduated</option>
+          </select></div>
+        <div class="actions">
+          <button id="saveBtn">Register student</button>
+          <button id="cancelBtn" class="danger" style="display:none">Cancel</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="form-row" style="margin-top:20px">
+      <div><input id="search" placeholder="Search by name or student number…"></div>
+      <div><select id="filterClass"></select></div>
+    </div>
+    <p id="msg" class="error"></p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>No.</th><th>Name</th><th>Gender</th><th>Class</th><th>Status</th><th>Login</th><th></th></tr></thead>
+        <tbody id="rows"><tr><td colspan="7">Loading…</td></tr></tbody>
+      </table>
+    </div>
+
+    <!-- Parents of one student (opens when you click "Parents") -->
+    <div class="card" id="panel" style="display:none">
+      <h3 id="panelTitle">Parents</h3>
+      <p style="font-size:14px;margin-bottom:10px">Parent not in the list? Add them first on the <a href="parents.html">Parents page</a>.</p>
+      <div class="form-row">
+        <div><label for="lParent">Parent / guardian</label><select id="lParent"></select></div>
+        <div><label for="lRelation">Relationship</label>
+          <select id="lRelation">
+            <option>Father</option><option>Mother</option><option>Guardian</option>
+            <option>Uncle</option><option>Aunt</option><option>Sibling</option><option>Other</option>
+          </select></div>
+        <div><label><input type="checkbox" id="lPrimary" style="width:auto"> Main contact</label></div>
+        <div><button id="linkBtn">Link parent</button></div>
+      </div>
+      <p id="panelMsg" class="error"></p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Parent</th><th>Phone</th><th>Relationship</th><th>Main contact</th><th></th></tr></thead>
+          <tbody id="linkRows"></tbody>
+        </table>
+      </div>
+    </div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+  <script src="config.js"></script>
+  <script>
+    const $ = id => document.getElementById(id);
+    const COUNTIES = ["Bomi","Bong","Gbarpolu","Grand Bassa","Grand Cape Mount","Grand Gedeh","Grand Kru",
+      "Lofa","Margibi","Maryland","Montserrado","Nimba","River Cess","River Gee","Sinoe"];
+    let classes = [], parents = [], students = [], accounts = [], editingId = null, currentStudent = null;
+
+    async function start() {
+      loadSchoolName();
+      if (!await requireRole(["admin", "registrar"])) return;
+
+      const [c, p, a] = await Promise.all([
+        db.from("classes").select("id, name, grade_level, section").order("grade_level").order("section"),
+        db.from("parents").select("id, full_name, phone").order("full_name"),
+        db.from("profiles").select("id, full_name, email").eq("role", "student").order("full_name")
+      ]);
+      classes = c.data || [];
+      parents = p.data || [];
+      accounts = a.data || [];
+
+      const classOptions = classes.map(x => `<option value="${x.id}">${esc(x.name)}</option>`).join("");
+      $("sClass").innerHTML = '<option value="">— Choose class —</option>' + classOptions;
+      $("filterClass").innerHTML = '<option value="">All classes</option>' + classOptions;
+      $("sCounty").innerHTML = '<option value="">—</option>' + COUNTIES.map(x => `<option>${x}</option>`).join("");
+      $("lParent").innerHTML = '<option value="">— Choose parent —</option>' +
+        parents.map(x => `<option value="${x.id}">${esc(x.full_name)} (${esc(x.phone)})</option>`).join("");
+
+      await loadStudents();
+      resetForm();
+    }
+
+    function className(id) { return (classes.find(c => c.id === id) || {}).name || "—"; }
+    function fullName(s) { return [s.first_name, s.middle_name, s.last_name].filter(Boolean).join(" "); }
+
+    // Student login accounts not yet linked to another student
+    function fillLogin(selected = "") {
+      const used = students.filter(s => s.profile_id && s.id !== editingId).map(s => s.profile_id);
+      $("sLogin").innerHTML = '<option value="">— No login yet —</option>' +
+        accounts.filter(a => !used.includes(a.id))
+          .map(a => `<option value="${a.id}" ${a.id === selected ? "selected" : ""}>${esc(a.full_name)} (${esc(a.email)})</option>`).join("");
+    }
+
+    async function loadStudents() {
+      const { data, error } = await db.from("students")
+        .select("id, student_number, first_name, middle_name, last_name, gender, date_of_birth, class_id, county, address, admission_date, status, profile_id")
+        .order("last_name").order("first_name");
+      if (error) { showMsg("Could not load students: " + error.message, false); return; }
+      students = data;
+      draw();
+    }
+
+    function draw() {
+      const q = $("search").value.toLowerCase();
+      const cls = $("filterClass").value;
+      const list = students.filter(s =>
+        (fullName(s) + " " + s.student_number).toLowerCase().includes(q) &&
+        (!cls || s.class_id === Number(cls)));
+      $("rows").innerHTML = list.map(s => `
+        <tr>
+          <td>${esc(s.student_number)}</td>
+          <td><b>${esc(fullName(s))}</b></td>
+          <td>${esc(s.gender || "—")}</td>
+          <td>${esc(className(s.class_id))}</td>
+          <td>${esc(s.status)}</td>
+          <td>${s.profile_id ? "✔" : "—"}</td>
+          <td class="actions">
+            <button class="small" onclick="editStudent(${s.id})">Edit</button>
+            <button class="small" onclick="openParents(${s.id})">Parents</button>
+          </td>
+        </tr>`).join("") || '<tr><td colspan="7">No students found.</td></tr>';
+    }
+
+    async function suggestNumber() {
+      const { count } = await db.from("students").select("id", { count: "exact", head: true });
+      $("sNumber").value = "SP" + new Date().getFullYear() + "-" + String((count || 0) + 1).padStart(4, "0");
+    }
+
+    function resetForm() {
+      editingId = null;
+      ["sFirst","sMiddle","sLast","sDob","sAddress"].forEach(id => $(id).value = "");
+      $("sGender").value = ""; $("sClass").value = ""; $("sCounty").value = ""; $("sStatus").value = "active";
+      $("sAdmitted").value = new Date().toISOString().slice(0, 10);
+      $("formTitle").textContent = "Register a student";
+      $("saveBtn").textContent = "Register student";
+      $("cancelBtn").style.display = "none";
+      fillLogin();
+      suggestNumber();
+    }
+
+    function editStudent(id) {
+      const s = students.find(x => x.id === id);
+      editingId = id;
+      $("sNumber").value = s.student_number;  $("sFirst").value = s.first_name;
+      $("sMiddle").value = s.middle_name || ""; $("sLast").value = s.last_name;
+      $("sGender").value = s.gender || "";     $("sDob").value = s.date_of_birth || "";
+      $("sClass").value = s.class_id || "";    $("sCounty").value = s.county || "";
+      $("sAddress").value = s.address || "";   $("sAdmitted").value = s.admission_date || "";
+      $("sStatus").value = s.status;
+      fillLogin(s.profile_id || "");
+      $("formTitle").textContent = "Edit student: " + fullName(s);
+      $("saveBtn").textContent = "Save changes";
+      $("cancelBtn").style.display = "";
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+
+    async function saveStudent() {
+      const d = {
+        student_number: val("sNumber"), first_name: val("sFirst"), middle_name: val("sMiddle") || null,
+        last_name: val("sLast"), gender: $("sGender").value || null, date_of_birth: val("sDob") || null,
+        class_id: Number($("sClass").value) || null, county: $("sCounty").value || null,
+        address: val("sAddress") || null, admission_date: val("sAdmitted") || null,
+        status: $("sStatus").value, profile_id: $("sLogin").value || null
+      };
+      if (!d.student_number || !d.first_name || !d.last_name) {
+        showMsg("Student number, first name and last name are required.", false); return;
+      }
+      const { error } = editingId
+        ? await db.from("students").update(d).eq("id", editingId)
+        : await db.from("students").insert(d);
+      if (error) {
+        showMsg(error.code === "23505" ? "That student number or login is already used." : "Could not save: " + error.message, false);
+        return;
+      }
+      showMsg(editingId ? "Student updated ✔" : "Student registered ✔", true);
+      await loadStudents();
+      resetForm();
+    }
+
+    // ----- Parents of one student -----
+    function openParents(id) {
+      currentStudent = id;
+      const s = students.find(x => x.id === id);
+      $("panelTitle").textContent = "Parents of " + fullName(s);
+      $("panel").style.display = "block";
+      showMsg("", true, "panelMsg");
+      loadLinks();
+      $("panel").scrollIntoView({ behavior: "smooth" });
+    }
+
+    async function loadLinks() {
+      const { data, error } = await db.from("parent_students")
+        .select("parent_id, relationship, is_primary_contact").eq("student_id", currentStudent);
+      if (error) { showMsg("Could not load: " + error.message, false, "panelMsg"); return; }
+      $("linkRows").innerHTML = data.map(l => {
+        const p = parents.find(x => x.id === l.parent_id) || {};
+        return `<tr>
+          <td>${esc(p.full_name || "?")}</td>
+          <td>${esc(p.phone || "")}</td>
+          <td>${esc(l.relationship || "—")}</td>
+          <td>${l.is_primary_contact ? "✔" : ""}</td>
+          <td><button class="small danger" onclick="unlink(${l.parent_id})">Remove</button></td>
+        </tr>`;
+      }).join("") || '<tr><td colspan="5">No parents linked yet.</td></tr>';
+    }
+
+    async function linkParent() {
+      const parentId = $("lParent").value;
+      if (!parentId) { showMsg("Please choose a parent.", false, "panelMsg"); return; }
+      const { error } = await db.from("parent_students").insert({
+        parent_id: Number(parentId), student_id: currentStudent,
+        relationship: $("lRelation").value, is_primary_contact: $("lPrimary").checked
+      });
+      if (error) {
+        showMsg(error.code === "23505" ? "This parent is already linked to this student." : "Could not link: " + error.message, false, "panelMsg");
+        return;
+      }
+      showMsg("Parent linked ✔", true, "panelMsg");
+      $("lPrimary").checked = false;
+      loadLinks();
+    }
+
+    async function unlink(parentId) {
+      if (!confirm("Remove this parent from this student?")) return;
+      const { error } = await db.from("parent_students").delete()
+        .eq("parent_id", parentId).eq("student_id", currentStudent);
+      if (error) { showMsg("Could not remove: " + error.message, false, "panelMsg"); return; }
+      showMsg("Parent removed ✔", true, "panelMsg");
+      loadLinks();
+    }
+
+    $("saveBtn").addEventListener("click", saveStudent);
+    $("cancelBtn").addEventListener("click", resetForm);
+    $("linkBtn").addEventListener("click", linkParent);
+    $("search").addEventListener("input", draw);
+    $("filterClass").addEventListener("change", draw);
+    start();
+  </script>
+</body>
+</html>

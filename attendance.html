@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SchoolPlus · Attendance</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>✅ Attendance · <span class="school-name">SchoolPlus</span></h1>
+    <button onclick="location.href='dashboard.html'">← Dashboard</button>
+  </header>
+
+  <main>
+    <div class="card">
+      <div class="form-row">
+        <div><label for="aClass">Class</label><select id="aClass"></select></div>
+        <div><label for="aDate">Date</label><input id="aDate" type="date"></div>
+        <div><button id="loadBtn">Open register</button></div>
+      </div>
+    </div>
+
+    <p id="msg" class="error"></p>
+
+    <div id="sheet" style="display:none">
+      <div class="actions" style="margin-top:16px">
+        <button class="small" id="allPresent">Mark all present</button>
+        <span class="summary" id="summary"></span>
+      </div>
+      <p class="sub" style="margin-top:8px">P = Present · A = Absent · L = Late · E = Excused</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>#</th><th>Student</th><th>Status</th><th>Note</th></tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+      <button id="saveBtn">Save attendance</button>
+      <p id="viewOnly" class="sub" style="display:none;margin-top:12px">View only: teachers and the admin record attendance.</p>
+    </div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+  <script src="config.js"></script>
+  <script>
+    const $ = id => document.getElementById(id);
+    const STATUSES = [["present","P"], ["absent","A"], ["late","L"], ["excused","E"]];
+    let me = null, students = [], marks = {}, canSave = false;
+
+    async function start() {
+      loadSchoolName();
+      me = await requireRole(["teacher", "admin", "principal", "vice_principal"]);
+      if (!me) return;
+      canSave = me.role === "teacher" || me.role === "admin";
+
+      const today = new Date().toISOString().slice(0, 10);
+      $("aDate").value = today;
+      $("aDate").max = today;
+
+      // Teachers only see the classes they teach
+      const { data: all } = await db.from("classes")
+        .select("id, name, class_teacher_id").order("grade_level").order("section");
+      let mine = all || [];
+      if (me.role === "teacher") {
+        const { data: cs } = await db.from("class_subjects").select("class_id").eq("teacher_id", me.id);
+        const ids = new Set((cs || []).map(x => x.class_id));
+        mine = mine.filter(c => c.class_teacher_id === me.id || ids.has(c.id));
+      }
+      if (!mine.length) { showMsg("You haven't been assigned to any class yet. Ask the admin.", false); return; }
+      $("aClass").innerHTML = mine.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join("");
+    }
+
+    async function openRegister() {
+      const classId = Number($("aClass").value);
+      const date = $("aDate").value;
+      if (!classId || !date) { showMsg("Choose a class and a date.", false); return; }
+      showMsg("", true);
+
+      const { data: list, error } = await db.from("students")
+        .select("id, student_number, first_name, last_name")
+        .eq("class_id", classId).eq("status", "active")
+        .order("last_name").order("first_name");
+      if (error) { showMsg("Could not load students: " + error.message, false); return; }
+      students = list;
+      marks = {};
+      students.forEach(s => marks[s.id] = { status: null, note: "" });
+
+      if (students.length) {
+        const { data: existing } = await db.from("attendance")
+          .select("student_id, status, note").eq("date", date)
+          .in("student_id", students.map(s => s.id));
+        (existing || []).forEach(r => marks[r.student_id] = { status: r.status, note: r.note || "" });
+      }
+
+      $("sheet").style.display = "block";
+      $("saveBtn").style.display = canSave ? "" : "none";
+      $("allPresent").style.display = canSave ? "" : "none";
+      $("viewOnly").style.display = canSave ? "none" : "";
+      draw();
+    }
+
+    function draw() {
+      $("rows").innerHTML = students.map((s, i) => `
+        <tr>
+          <td>${i + 1}</td>
+          <td><b>${esc(s.first_name + " " + s.last_name)}</b><div class="sub">${esc(s.student_number)}</div></td>
+          <td><div class="seg">${STATUSES.map(([st, label]) =>
+            `<button class="${marks[s.id].status === st ? "on " + st : ""}" ${canSave ? "" : "disabled"}
+               onclick="setMark(${s.id}, '${st}')">${label}</button>`).join("")}</div></td>
+          <td><input value="${esc(marks[s.id].note)}" placeholder="Optional" ${canSave ? "" : "disabled"}
+               onchange="marks[${s.id}].note = this.value"></td>
+        </tr>`).join("") || '<tr><td colspan="4">No active students in this class.</td></tr>';
+      updateSummary();
+    }
+
+    function setMark(id, status) { marks[id].status = status; draw(); }
+
+    function updateSummary() {
+      const all = Object.values(marks);
+      const n = st => all.filter(m => m.status === st).length;
+      const unmarked = all.filter(m => !m.status).length;
+      $("summary").textContent = `Present ${n("present")} · Absent ${n("absent")} · Late ${n("late")} · Excused ${n("excused")}` +
+        (unmarked ? ` · Not marked ${unmarked}` : "");
+    }
+
+    async function save() {
+      const date = $("aDate").value;
+      const rows = students.filter(s => marks[s.id].status).map(s => ({
+        student_id: s.id, date: date, status: marks[s.id].status,
+        note: marks[s.id].note.trim() || null, marked_by: me.id
+      }));
+      if (!rows.length) { showMsg("Mark at least one student first.", false); return; }
+
+      $("saveBtn").disabled = true; $("saveBtn").textContent = "Saving…";
+      const { error } = await db.from("attendance").upsert(rows, { onConflict: "student_id,date" });
+      $("saveBtn").disabled = false; $("saveBtn").textContent = "Save attendance";
+
+      if (error) { showMsg("Could not save: " + error.message, false); return; }
+      const left = students.length - rows.length;
+      showMsg(`Attendance saved for ${rows.length} students ✔` + (left ? ` (${left} not marked yet)` : ""), true);
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+
+    $("loadBtn").addEventListener("click", openRegister);
+    $("allPresent").addEventListener("click", () => {
+      students.forEach(s => marks[s.id].status = "present"); draw();
+    });
+    $("saveBtn").addEventListener("click", save);
+    start();
+  </script>
+</body>
+</html>

@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SchoolPlus · Expenses</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>📤 Expenses · <span class="school-name">SchoolPlus</span></h1>
+    <button onclick="location.href='dashboard.html'">← Dashboard</button>
+  </header>
+
+  <main>
+    <div class="card" id="recordCard">
+      <h3>Record an expense</h3>
+      <div class="form-row">
+        <div><label for="eDate">Date</label><input id="eDate" type="date"></div>
+        <div><label for="eCat">Category</label>
+          <select id="eCat">
+            <option>Utilities</option><option>Supplies</option><option>Repairs</option><option>Transport</option>
+            <option>Food</option><option>Rent</option><option>Events</option><option>Other</option>
+          </select></div>
+        <div><label for="eDesc">Description</label><input id="eDesc" placeholder="e.g. Generator fuel"></div>
+        <div><label for="eTo">Paid to</label><input id="eTo"></div>
+        <div><label for="eAmount">Amount</label><input id="eAmount" type="number" min="0" step="0.01"></div>
+        <div><button id="addBtn">Submit for approval</button></div>
+      </div>
+    </div>
+
+    <div class="form-row" style="margin-top:20px">
+      <div><label for="eMonth">Month</label><input id="eMonth" type="month"></div>
+    </div>
+    <p class="summary" id="totals" style="margin-top:8px"></p>
+    <p id="msg" class="error"></p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Date</th><th>Category</th><th>Description</th><th>Paid to</th><th>Amount</th><th>Status</th><th></th></tr></thead>
+        <tbody id="rows"><tr><td colspan="7">Loading…</td></tr></tbody>
+      </table>
+    </div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+  <script src="config.js"></script>
+  <script>
+    const $ = id => document.getElementById(id);
+    let me = null, canRecord = false, canApprove = false;
+
+    async function start() {
+      loadSchoolName();
+      me = await requireRole(["accountant", "admin", "principal"]);
+      if (!me) return;
+      canRecord = me.role === "accountant" || me.role === "admin";
+      canApprove = me.role === "principal" || me.role === "admin";
+      if (!canRecord) $("recordCard").style.display = "none";
+
+      const today = new Date().toISOString().slice(0, 10);
+      $("eDate").value = today;
+      $("eMonth").value = today.slice(0, 7);
+      load();
+    }
+
+    async function load() {
+      const [y, m] = $("eMonth").value.split("-").map(Number);
+      const from = `${y}-${String(m).padStart(2, "0")}-01`;
+      const to = m === 12 ? `${y + 1}-01-01` : `${y}-${String(m + 1).padStart(2, "0")}-01`;
+
+      const { data, error } = await db.from("expenses")
+        .select("id, category, description, amount, spent_on, paid_to, status")
+        .gte("spent_on", from).lt("spent_on", to).order("spent_on", { ascending: false });
+      if (error) { showMsg("Could not load expenses: " + error.message, false); return; }
+
+      const sum = st => data.filter(e => e.status === st).reduce((s, e) => s + Number(e.amount), 0);
+      $("totals").textContent = `Approved ${formatMoney(sum("approved"))} · Pending ${formatMoney(sum("pending"))} · Rejected ${formatMoney(sum("rejected"))}`;
+
+      $("rows").innerHTML = data.map(e => `
+        <tr>
+          <td>${esc(e.spent_on)}</td>
+          <td>${esc(e.category)}</td>
+          <td>${esc(e.description || "")}</td>
+          <td>${esc(e.paid_to || "")}</td>
+          <td>${formatMoney(e.amount)}</td>
+          <td><span class="pill ${e.status}">${e.status}</span></td>
+          <td class="actions">
+            ${canApprove && e.status === "pending" ? `
+              <button class="small" onclick="decide(${e.id}, 'approved')">Approve</button>
+              <button class="small danger" onclick="decide(${e.id}, 'rejected')">Reject</button>` : ""}
+            ${canRecord && e.status === "pending" && !canApprove ? `
+              <button class="small danger" onclick="removeExpense(${e.id})">Delete</button>` : ""}
+          </td>
+        </tr>`).join("") || '<tr><td colspan="7">No expenses this month.</td></tr>';
+    }
+
+    async function addExpense() {
+      const amount = Number(val("eAmount"));
+      if (!(amount > 0)) { showMsg("Enter an amount greater than 0.", false); return; }
+      if (!val("eDesc")) { showMsg("Please describe the expense.", false); return; }
+
+      const { error } = await db.from("expenses").insert({
+        spent_on: val("eDate"), category: $("eCat").value, description: val("eDesc"),
+        paid_to: val("eTo") || null, amount: amount, recorded_by: me.id, status: "pending"
+      });
+      if (error) { showMsg("Could not save: " + error.message, false); return; }
+      showMsg("Expense submitted for approval ✔", true);
+      ["eDesc", "eTo", "eAmount"].forEach(id => $(id).value = "");
+      load();
+    }
+
+    async function decide(id, status) {
+      if (!confirm(status === "approved" ? "Approve this expense?" : "Reject this expense?")) return;
+      const { error } = await db.from("expenses").update({ status: status, approved_by: me.id }).eq("id", id);
+      if (error) { showMsg("Could not update: " + error.message, false); return; }
+      showMsg(status === "approved" ? "Expense approved ✔" : "Expense rejected", true);
+      load();
+    }
+
+    async function removeExpense(id) {
+      if (!confirm("Delete this pending expense?")) return;
+      const { error } = await db.from("expenses").delete().eq("id", id);
+      if (error) { showMsg("Could not delete: " + error.message, false); return; }
+      showMsg("Expense deleted ✔", true);
+      load();
+    }
+
+    $("addBtn").addEventListener("click", addExpense);
+    $("eMonth").addEventListener("change", load);
+    start();
+  </script>
+</body>
+</html>

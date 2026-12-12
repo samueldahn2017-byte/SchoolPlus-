@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SchoolPlus · Fees</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>💵 Fees · <span class="school-name">SchoolPlus</span></h1>
+    <button onclick="location.href='dashboard.html'">← Dashboard</button>
+  </header>
+
+  <main>
+    <p>Academic year: <b id="year">…</b> · <a href="payments.html">Payments &amp; balances →</a></p>
+    <p id="msg" class="error"></p>
+
+    <div class="card edit-only">
+      <h3>1. Set a fee for a class level</h3>
+      <div class="form-row">
+        <div><label for="fLevel">Class level</label><select id="fLevel"></select></div>
+        <div><label for="fType">Fee item</label><select id="fType"></select></div>
+        <div><label for="fAmount">Amount</label><input id="fAmount" type="number" min="0" step="0.01"></div>
+        <div><button id="setFeeBtn">Save fee</button></div>
+      </div>
+      <div class="form-row" style="margin-top:14px">
+        <div><label for="newType">New fee item (optional)</label><input id="newType" placeholder="e.g. Computer Lab"></div>
+        <div><button class="small" id="addTypeBtn">Add fee item</button></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Fee structure</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Class level</th><th>Fee item</th><th>Amount</th><th></th></tr></thead>
+          <tbody id="feeRows"><tr><td colspan="4">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card edit-only">
+      <h3>2. Bill students</h3>
+      <p class="sub" style="margin-bottom:10px">Creates an invoice for every active student in the chosen level, for each fee set above.
+        Students already billed for a fee are skipped, so it's safe to run again after new students join.</p>
+      <div class="form-row">
+        <div><label for="bLevel">Class level</label><select id="bLevel"></select></div>
+        <div><label for="bDue">Due date</label><input id="bDue" type="date"></div>
+        <div><button id="billBtn">Create invoices</button></div>
+      </div>
+      <p id="billInfo" class="sub" style="margin-top:8px"></p>
+    </div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+  <script src="config.js"></script>
+  <script>
+    const $ = id => document.getElementById(id);
+    let me = null, yearId = null, types = [], fees = [], canEdit = false;
+
+    async function start() {
+      loadSchoolName();
+      me = await requireRole(["accountant", "admin", "principal"]);
+      if (!me) return;
+      canEdit = me.role !== "principal";
+      if (!canEdit) document.querySelectorAll(".edit-only").forEach(e => e.style.display = "none");
+
+      const { data: yr } = await db.from("academic_years").select("id, name").eq("is_current", true).limit(1);
+      if (!yr || !yr.length) { showMsg("No current academic year found.", false); return; }
+      yearId = yr[0].id;
+      $("year").textContent = yr[0].name;
+      $("fLevel").innerHTML = gradeOptions();
+      $("bLevel").innerHTML = gradeOptions();
+
+      await loadTypes();
+      await loadFees();
+    }
+
+    function typeName(id) { return (types.find(t => t.id === id) || {}).name || "?"; }
+
+    async function loadTypes() {
+      const { data } = await db.from("fee_types").select("id, name").order("name");
+      types = data || [];
+      $("fType").innerHTML = types.map(t => `<option value="${t.id}">${esc(t.name)}</option>`).join("");
+    }
+
+    async function loadFees() {
+      const { data, error } = await db.from("fee_structure")
+        .select("id, grade_level, fee_type_id, amount").eq("academic_year_id", yearId);
+      if (error) { showMsg("Could not load fees: " + error.message, false); return; }
+      fees = data || [];
+
+      let html = "";
+      GRADE_LEVELS.forEach(g => {
+        const list = fees.filter(f => f.grade_level === g.value)
+          .sort((a, b) => typeName(a.fee_type_id).localeCompare(typeName(b.fee_type_id)));
+        if (!list.length) return;
+        list.forEach((f, i) => html += `
+          <tr>
+            <td>${i === 0 ? "<b>" + g.label + "</b>" : ""}</td>
+            <td>${esc(typeName(f.fee_type_id))}</td>
+            <td>${formatMoney(f.amount)}</td>
+            <td>${canEdit ? `<button class="small danger" onclick="removeFee(${f.id})">Delete</button>` : ""}</td>
+          </tr>`);
+        const total = list.reduce((s, f) => s + Number(f.amount), 0);
+        html += `<tr><td></td><td><b>Total per student</b></td><td><b>${formatMoney(total)}</b></td><td></td></tr>`;
+      });
+      $("feeRows").innerHTML = html || '<tr><td colspan="4">No fees set yet.</td></tr>';
+      billPreview();
+    }
+
+    async function setFee() {
+      const amount = Number(val("fAmount"));
+      if (val("fAmount") === "" || isNaN(amount) || amount < 0) { showMsg("Enter a valid amount.", false); return; }
+      if (!$("fType").value) { showMsg("Choose a fee item.", false); return; }
+
+      const { error } = await db.from("fee_structure").upsert({
+        academic_year_id: yearId, grade_level: Number($("fLevel").value),
+        fee_type_id: Number($("fType").value), amount: amount
+      }, { onConflict: "academic_year_id,grade_level,fee_type_id" });
+      if (error) { showMsg("Could not save fee: " + error.message, false); return; }
+      showMsg("Fee saved ✔", true);
+      $("fAmount").value = "";
+      loadFees();
+    }
+
+    async function addType() {
+      const name = val("newType");
+      if (!name) { showMsg("Type the name of the new fee item.", false); return; }
+      const { error } = await db.from("fee_types").insert({ name: name });
+      if (error) { showMsg(error.code === "23505" ? "That fee item already exists." : "Could not add: " + error.message, false); return; }
+      showMsg("Fee item added ✔", true);
+      $("newType").value = "";
+      loadTypes();
+    }
+
+    async function removeFee(id) {
+      if (!confirm("Delete this fee? Invoices already created are not changed.")) return;
+      const { error } = await db.from("fee_structure").delete().eq("id", id);
+      if (error) { showMsg("Could not delete: " + error.message, false); return; }
+      showMsg("Fee deleted ✔", true);
+      loadFees();
+    }
+
+    function billPreview() {
+      const list = fees.filter(f => f.grade_level === Number($("bLevel").value));
+      const total = list.reduce((s, f) => s + Number(f.amount), 0);
+      $("billInfo").textContent = list.length
+        ? `${list.length} fee item(s), ${formatMoney(total)} per student.`
+        : "No fees set for this level yet.";
+    }
+
+    async function bill() {
+      const lvl = Number($("bLevel").value);
+      const list = fees.filter(f => f.grade_level === lvl);
+      if (!list.length) { showMsg("Set fees for this level first.", false); return; }
+
+      const { data: cls } = await db.from("classes").select("id")
+        .eq("academic_year_id", yearId).eq("grade_level", lvl);
+      const classIds = (cls || []).map(c => c.id);
+      if (!classIds.length) { showMsg("There are no classes for this level.", false); return; }
+
+      const { data: studs } = await db.from("students").select("id")
+        .in("class_id", classIds).eq("status", "active");
+      if (!studs || !studs.length) { showMsg("No active students in this level.", false); return; }
+      if (!confirm(`Create invoices for ${studs.length} student(s) in ${gradeLabel(lvl)}?`)) return;
+
+      const rows = [];
+      studs.forEach(s => list.forEach(f => rows.push({
+        student_id: s.id, academic_year_id: yearId, fee_type_id: f.fee_type_id,
+        description: typeName(f.fee_type_id), amount: f.amount,
+        due_date: val("bDue") || null, created_by: me.id
+      })));
+
+      $("billBtn").disabled = true;
+      const { data, error } = await db.from("invoices")
+        .upsert(rows, { onConflict: "student_id,academic_year_id,fee_type_id", ignoreDuplicates: true })
+        .select("id");
+      $("billBtn").disabled = false;
+      if (error) { showMsg("Could not create invoices: " + error.message, false); return; }
+
+      const made = (data || []).length;
+      showMsg(`${made} invoice(s) created ✔` + (rows.length - made ? ` (${rows.length - made} already existed and were skipped)` : ""), true);
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+
+    $("setFeeBtn").addEventListener("click", setFee);
+    $("addTypeBtn").addEventListener("click", addType);
+    $("billBtn").addEventListener("click", bill);
+    $("bLevel").addEventListener("change", billPreview);
+    start();
+  </script>
+</body>
+</html>

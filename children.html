@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SchoolPlus · My Children</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>👨‍👩‍👧 My Children · <span class="school-name">SchoolPlus</span></h1>
+    <button onclick="location.href='dashboard.html'">← Dashboard</button>
+  </header>
+
+  <main>
+    <div id="children"><p>Loading…</p></div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+  <script src="config.js"></script>
+  <script>
+    const $ = id => document.getElementById(id);
+    const money = n => "$" + Number(n || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const notice = text => `<div class="notice">${text}</div>`;
+
+        async function start() {
+      loadSchoolName();
+      const me = await requireRole(["parent", "student"]);
+      if (!me) return;
+
+      let kids = [];
+      if (me.role === "student") {
+        document.querySelector("header h1").firstChild.textContent = "📋 My School Record · ";
+        const { data: st, error } = await db.from("students")
+          .select("id, student_number, first_name, last_name, class_id").eq("profile_id", me.id);
+        if (error) { $("children").innerHTML = notice("Could not load: " + esc(error.message)); return; }
+        const { data: cls } = await db.from("classes").select("id, name");
+        kids = (st || []).map(s => ({
+          student_id: s.id, student_name: s.first_name + " " + s.last_name,
+          student_number: s.student_number, relationship: "",
+          class_name: ((cls || []).find(c => c.id === s.class_id) || {}).name }));
+      } else {
+        const { data, error } = await db.from("parent_children")
+          .select("student_id, student_name, student_number, class_name, relationship")
+          .eq("parent_profile_id", me.id);
+        if (error) { $("children").innerHTML = notice("Could not load: " + esc(error.message)); return; }
+        kids = data || [];
+      }
+
+      if (!kids.length) {
+        $("children").innerHTML = notice(me.role === "student"
+          ? "Your login is not linked to a student record yet. Please contact the school."
+          : "No children are linked to your account yet. Please contact the school.");
+        return;
+      }
+
+      const since = new Date(Date.now() - 30 * 864e5).toISOString().slice(0, 10);
+      const cards = await Promise.all(kids.map(k => childCard(k, since)));
+      $("children").innerHTML = cards.join("");
+    }
+
+    async function childCard(k, since) {
+      const [att, bal, avg] = await Promise.all([
+        db.from("attendance").select("date, status").eq("student_id", k.student_id)
+          .gte("date", since).order("date", { ascending: false }),
+        db.from("student_balances").select("total_billed, total_discounts, total_paid, balance")
+          .eq("student_id", k.student_id).maybeSingle(),
+        db.from("student_period_averages").select("period_name, average, grading_period_id")
+          .eq("student_id", k.student_id).order("grading_period_id")
+      ]);
+
+      const a = att.data || [];
+      const count = st => a.filter(x => x.status === st).length;
+      const rate = a.length ? Math.round((count("present") + count("late")) / a.length * 100) + "%" : "—";
+      const b = bal.data || {};
+      const avgs = avg.data || [];
+      const latest = avgs[avgs.length - 1];
+      const owed = (b.total_billed || 0) - (b.total_discounts || 0);
+
+      return `
+        <div class="child-card">
+          <h3>${esc(k.student_name)}</h3>
+          <div class="sub">${esc(k.class_name || "No class yet")} · No. ${esc(k.student_number)} · ${esc(k.relationship || "")}</div>
+          <div class="stats">
+            <div class="stat"><div class="label">Attendance (30 days)</div><div class="value">${rate}</div></div>
+            <div class="stat"><div class="label">Days absent</div><div class="value">${count("absent")}</div></div>
+            <div class="stat"><div class="label">Latest average</div>
+              <div class="value">${latest ? latest.average : "—"}</div>
+              ${latest ? `<div class="sub">${esc(latest.period_name)}</div>` : ""}</div>
+            <div class="stat"><div class="label">Fees balance</div>
+              <div class="value">${money(b.balance)}</div>
+              <div class="sub">Paid ${money(b.total_paid)} of ${money(owed)}</div></div>
+          </div>
+          <div class="recent"><b>Recent attendance</b><br>
+            ${a.slice(0, 10).map(x => `<span class="dot ${x.status}"></span>${x.date} · ${x.status}`).join("<br>")
+              || "No attendance recorded yet."}
+          </div>
+        </div>`;
+    }
+
+    start();
+  </script>
+</body>
+</html>

@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SchoolPlus · Report Card</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>📄 Report Card · <span class="school-name">SchoolPlus</span></h1>
+    <button onclick="location.href='dashboard.html'">← Dashboard</button>
+  </header>
+
+  <main>
+    <div class="card no-print">
+      <div class="form-row">
+        <div id="classBox"><label for="rClass">Class</label><select id="rClass"></select></div>
+        <div><label for="rStudent">Student</label><select id="rStudent"></select></div>
+        <div><button id="showBtn">Show report card</button></div>
+      </div>
+    </div>
+    <p id="msg" class="error no-print"></p>
+
+    <div id="report" style="display:none">
+      <div class="report">
+         <div class="print-head">
+          <div class="ph-logo school-logo"></div>
+          <div class="ph-text">
+            <h2 class="school-name">SchoolPlus</h2>
+            <div class="ph-motto school-motto"></div>
+            <div class="ph-contact school-contact"></div>
+          </div>
+          <div class="ph-logo school-logo"></div>
+        </div>
+        <div class="ph-band">STUDENT REPORT CARD · <span id="rYear"></span></div>
+        <div class="report-info" id="rInfo"></div>
+        <div class="table-wrap">
+          <table class="rc">
+            <thead id="rHead"></thead>
+            <tbody id="rBody"></tbody>
+            <tfoot id="rFoot"></tfoot>
+          </table>
+        </div>
+        <div class="report-info" id="rAttendance"></div>
+
+        <div class="comments">
+          <div><label for="cPeriod">Comments for</label><select id="cPeriod"></select></div>
+          <div><label for="cConduct">Conduct</label>
+            <select id="cConduct">
+              <option value="">—</option><option>Excellent</option><option>Very Good</option>
+              <option>Good</option><option>Fair</option><option>Poor</option>
+            </select></div>
+          <div><label for="cTeacher">Class teacher's comment</label><textarea id="cTeacher" rows="2"></textarea></div>
+          <div><label for="cPrincipal">Principal's comment</label><textarea id="cPrincipal" rows="2"></textarea></div>
+          <p class="sub" id="approved"></p>
+          <div class="actions no-print"><button class="small" id="saveComments">Save comments</button></div>
+          <p id="cMsg" class="error no-print"></p>
+        </div>
+
+        <div class="signatures"><div>Class Teacher</div><div>Principal</div><div>Parent / Guardian</div></div>
+      </div>
+      <button class="no-print" onclick="window.print()">🖨️ Print report card</button>
+    </div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+  <script src="config.js"></script>
+  <script>
+    const $ = id => document.getElementById(id);
+    const PASS = 70;
+    let me = null, periods = [], classes = [], comments = {}, currentStudent = null;
+    let teacherEdit = false, principalEdit = false;
+
+    async function start() {
+      loadSchoolName();
+      me = await requireRole(["admin", "principal", "vice_principal", "teacher", "parent", "student"]);
+      if (!me) return;
+
+      const [yr, cl] = await Promise.all([
+        db.from("academic_years").select("id, name").eq("is_current", true).limit(1),
+        db.from("classes").select("id, name, grade_level, section, class_teacher_id").order("grade_level").order("section")
+      ]);
+      const year = yr.data && yr.data[0];
+      $("rYear").textContent = year ? year.name : "";
+      let pq = db.from("grading_periods").select("id, name, semester, sort_order").order("sort_order");
+      if (year) pq = pq.eq("academic_year_id", year.id);
+      periods = (await pq).data || [];
+      classes = cl.data || [];
+      $("cPeriod").innerHTML = periods.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join("");
+
+      if (me.role === "parent") {
+        $("classBox").style.display = "none";
+        const { data } = await db.from("parent_children")
+          .select("student_id, student_name").eq("parent_profile_id", me.id);
+        fillStudents((data || []).map(k => ({ id: k.student_id, name: k.student_name })));
+      } else if (me.role === "student") {
+        $("classBox").style.display = "none";
+        const { data } = await db.from("students").select("id, first_name, last_name").eq("profile_id", me.id);
+        fillStudents((data || []).map(s => ({ id: s.id, name: s.first_name + " " + s.last_name })));
+      } else {
+        let mine = classes;
+        if (me.role === "teacher") {
+          const { data: cs } = await db.from("class_subjects").select("class_id").eq("teacher_id", me.id);
+          const ids = new Set((cs || []).map(x => x.class_id));
+          mine = classes.filter(c => c.class_teacher_id === me.id || ids.has(c.id));
+        }
+        $("rClass").innerHTML = '<option value="">— Choose class —</option>' +
+          mine.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join("");
+        $("rClass").addEventListener("change", loadClassStudents);
+        fillStudents([]);
+      }
+    }
+
+    async function loadClassStudents() {
+      const id = Number($("rClass").value);
+      if (!id) { fillStudents([]); return; }
+      const { data } = await db.from("students").select("id, first_name, last_name")
+        .eq("class_id", id).eq("status", "active").order("last_name").order("first_name");
+      fillStudents((data || []).map(s => ({ id: s.id, name: s.first_name + " " + s.last_name })));
+    }
+
+    function fillStudents(list) {
+      $("rStudent").innerHTML = list.length
+        ? list.map(s => `<option value="${s.id}">${esc(s.name)}</option>`).join("")
+        : '<option value="">— No students —</option>';
+      if (list.length === 1 && (me.role === "parent" || me.role === "student")) showReport();
+    }
+
+    async function showReport() {
+      const sid = Number($("rStudent").value);
+      if (!sid) { showMsg("Choose a student.", false); return; }
+      showMsg("", true);
+      currentStudent = sid;
+
+      const { data: st, error } = await db.from("students")
+        .select("id, student_number, first_name, middle_name, last_name, gender, class_id").eq("id", sid).single();
+      if (error) { showMsg("Could not load student: " + error.message, false); return; }
+      const cls = classes.find(c => c.id === st.class_id) || {};
+
+      const [cs, subs, gr, att, com] = await Promise.all([
+        db.from("class_subjects").select("id, subject_id").eq("class_id", st.class_id),
+        db.from("subjects").select("id, name"),
+        db.from("grades").select("class_subject_id, grading_period_id, score").eq("student_id", sid),
+        db.from("attendance").select("status").eq("student_id", sid),
+        db.from("report_comments")
+          .select("grading_period_id, conduct, class_teacher_comment, principal_comment, approved_at").eq("student_id", sid)
+      ]);
+
+      // ----- Grades table -----
+      const sem1 = periods.filter(p => p.semester === 1), sem2 = periods.filter(p => p.semester === 2);
+      const subjName = id => ((subs.data || []).find(s => s.id === id) || {}).name || "?";
+      const subjectRows = (cs.data || []).map(c => ({ csId: c.id, name: subjName(c.subject_id) }))
+        .sort((a, b) => a.name.localeCompare(b.name));
+      const grades = gr.data || [];
+      const score = (csId, pid) => {
+        const g = grades.find(x => x.class_subject_id === csId && x.grading_period_id === pid);
+        return g && g.score !== null ? Number(g.score) : null;
+      };
+      const avg = arr => { const v = arr.filter(x => x !== null); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null; };
+      const fmt = v => v === null ? "" : `<span class="${v < PASS ? "fail" : ""}">${Number.isInteger(v) ? v : v.toFixed(1)}</span>`;
+
+      // Each row: sem1 periods, 1st sem avg, sem2 periods, 2nd sem avg, yearly avg
+      const avgCols = new Set([sem1.length, sem1.length + sem2.length + 1, sem1.length + sem2.length + 2]);
+      const matrix = subjectRows.map(r => {
+        const s1 = sem1.map(p => score(r.csId, p.id)), a1 = avg(s1);
+        const s2 = sem2.map(p => score(r.csId, p.id)), a2 = avg(s2);
+        return [...s1, a1, ...s2, a2, avg([a1, a2])];
+      });
+
+      $("rHead").innerHTML = "<tr><th>Subject</th>" +
+        sem1.map(p => `<th>${esc(p.name)}</th>`).join("") + '<th class="avgcol">1st Sem Avg</th>' +
+        sem2.map(p => `<th>${esc(p.name)}</th>`).join("") + '<th class="avgcol">2nd Sem Avg</th>' +
+        '<th class="avgcol">Yearly Avg</th></tr>';
+
+      $("rBody").innerHTML = subjectRows.map((r, i) => "<tr><td>" + esc(r.name) + "</td>" +
+        matrix[i].map((v, j) => `<td class="${avgCols.has(j) ? "avgcol" : ""}">${fmt(v)}</td>`).join("") + "</tr>").join("")
+        || `<tr><td colspan="${sem1.length + sem2.length + 4}">No subjects assigned to this class yet.</td></tr>`;
+
+      const colAvgs = matrix.length ? matrix[0].map((_, j) => avg(matrix.map(row => row[j]))) : [];
+      $("rFoot").innerHTML = matrix.length ? "<tr><td>Average</td>" +
+        colAvgs.map((v, j) => `<td class="${avgCols.has(j) ? "avgcol" : ""}">${fmt(v)}</td>`).join("") + "</tr>" : "";
+
+      const yearly = colAvgs.length ? colAvgs[colAvgs.length - 1] : null;
+      $("rInfo").innerHTML =
+        `<div><b>Name:</b> ${esc([st.first_name, st.middle_name, st.last_name].filter(Boolean).join(" "))}</div>` +
+        `<div><b>No.:</b> ${esc(st.student_number)}</div>` +
+        `<div><b>Class:</b> ${esc(cls.name || "—")}</div>` +
+        `<div><b>Gender:</b> ${esc(st.gender || "—")}</div>` +
+        `<div><b>Overall average:</b> ${yearly === null ? "—" : fmt(yearly)}</div>`;
+
+      // ----- Attendance -----
+      const a = att.data || [];
+      const n = s => a.filter(x => x.status === s).length;
+      $("rAttendance").innerHTML = `<div><b>Attendance:</b> Present ${n("present")} · Absent ${n("absent")}` +
+        ` · Late ${n("late")} · Excused ${n("excused")}</div>`;
+
+      // ----- Comments -----
+      comments = {};
+      (com.data || []).forEach(c => comments[c.grading_period_id] = c);
+      const withGrades = periods.filter(p => grades.some(g => g.grading_period_id === p.id));
+      $("cPeriod").value = (withGrades.length ? withGrades[withGrades.length - 1] : periods[0] || {}).id || "";
+
+      teacherEdit = me.role === "admin" || (me.role === "teacher" && cls.class_teacher_id === me.id);
+      principalEdit = me.role === "admin" || me.role === "principal";
+      $("cTeacher").disabled = !teacherEdit;
+      $("cPrincipal").disabled = !principalEdit;
+      $("cConduct").disabled = !(teacherEdit || principalEdit);
+      $("saveComments").style.display = (teacherEdit || principalEdit) ? "" : "none";
+      showComments();
+
+      $("report").style.display = "block";
+    }
+
+    function showComments() {
+      const c = comments[Number($("cPeriod").value)] || {};
+      $("cConduct").value = c.conduct || "";
+      $("cTeacher").value = c.class_teacher_comment || "";
+      $("cPrincipal").value = c.principal_comment || "";
+      $("approved").textContent = c.approved_at
+        ? "✔ Approved by the principal on " + new Date(c.approved_at).toLocaleDateString() : "";
+      showMsg("", true, "cMsg");
+    }
+
+    async function saveComments() {
+      const pid = Number($("cPeriod").value);
+      const d = { student_id: currentStudent, grading_period_id: pid, conduct: $("cConduct").value || null };
+      if (teacherEdit) d.class_teacher_comment = $("cTeacher").value.trim() || null;
+      if (principalEdit) {
+        d.principal_comment = $("cPrincipal").value.trim() || null;
+        if (d.principal_comment) { d.approved_by = me.id; d.approved_at = new Date().toISOString(); }
+      }
+      const { error } = await db.from("report_comments").upsert(d, { onConflict: "student_id,grading_period_id" });
+      if (error) { showMsg("Could not save: " + error.message, false, "cMsg"); return; }
+      comments[pid] = { ...(comments[pid] || {}), ...d };
+      showComments();
+      showMsg("Comments saved ✔", true, "cMsg");
+    }
+
+    $("showBtn").addEventListener("click", showReport);
+    $("cPeriod").addEventListener("change", showComments);
+    $("saveComments").addEventListener("click", saveComments);
+    start();
+  </script>
+</body>
+</html>

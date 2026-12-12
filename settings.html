@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SchoolPlus · Settings</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>⚙️ Settings · <span class="school-name">SchoolPlus</span></h1>
+    <button onclick="location.href='dashboard.html'">← Dashboard</button>
+  </header>
+
+  <main>
+    <div class="card">
+      <h3>School details</h3>
+      <div class="form-row">
+        <div><label for="sName">School name *</label><input id="sName"></div>
+        <div><label for="sMotto">Motto</label><input id="sMotto"></div>
+        <div><label for="sAddress">Address</label><input id="sAddress"></div>
+        <div><label for="sPhone">Phone</label><input id="sPhone"></div>
+        <div><label for="sEmail">Email</label><input id="sEmail" type="email"></div>
+      </div>
+
+      <h3 style="margin-top:20px">Logo</h3>
+      <div class="form-row">
+        <div><div class="ph-logo logo-preview" id="logoPreview"></div></div>
+        <div><label for="logoFile">Choose a logo image (PNG or JPG)</label><input id="logoFile" type="file" accept="image/*"></div>
+        <div><button class="small danger" id="removeLogo">Remove logo</button></div>
+      </div>
+
+      <button id="saveBtn">Save settings</button>
+      <p id="msg" class="error"></p>
+    </div>
+
+    <div class="card" id="yearCard" style="display:none">
+      <h3>Academic years</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Year</th><th>Dates</th><th>Status</th><th></th></tr></thead>
+          <tbody id="yearRows"></tbody>
+        </table>
+      </div>
+      <div class="form-row" style="margin-top:14px">
+        <div><label for="yName">New year</label><input id="yName" placeholder="e.g. 2027/2028"></div>
+        <div><label for="yStart">Starts</label><input id="yStart" type="date"></div>
+        <div><label for="yEnd">Ends</label><input id="yEnd" type="date"></div>
+        <div><button id="addYearBtn">Add year</button></div>
+      </div>
+      <p class="sub" style="margin-top:8px">Adding a year also creates its six periods and two semester exams.</p>
+      <p id="yMsg" class="error"></p>
+    </div>
+        <div class="card" id="backupCard" style="display:none">
+      <h3>Backup &amp; export</h3>
+      <p class="sub" style="margin-bottom:10px">Download your school's records as an Excel workbook, one sheet per record type.
+        Keep copies somewhere safe, such as a flash drive or Google Drive. Student, health and salary information is private: store the file carefully.</p>
+      <div id="bkGroups"></div>
+      <button id="bkAll">⬇ Download backup (Excel)</button>
+      <div class="form-row" style="margin-top:16px">
+        <div><label for="bkOne">Or one record type as CSV</label><select id="bkOne"></select></div>
+        <div><button class="small" id="bkCsv">⬇ Download CSV</button></div>
+      </div>
+      <p id="bkMsg" class="sub" style="margin-top:10px"></p>
+      <div id="bkProgress" class="sub"></div>
+    </div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+  <script src="config.js"></script>
+  <script>
+    const $ = id => document.getElementById(id);
+    let me = null, logoData = null;   // null = logo unchanged, "" = remove logo
+
+    async function start() {
+      loadSchoolName();
+      me = await requireRole(["admin", "principal"]);
+      if (!me) return;
+
+      const { data, error } = await db.from("school_settings").select("*").eq("id", 1).single();
+      if (error) { showMsg("Could not load settings: " + error.message, false); return; }
+      $("sName").value = data.school_name || "";
+      $("sMotto").value = data.motto || "";
+      $("sAddress").value = data.address || "";
+      $("sPhone").value = data.phone || "";
+      $("sEmail").value = data.email || "";
+      showLogo(data.logo_url);
+
+      if (me.role === "admin") { $("yearCard").style.display = "block"; loadYears(); }
+    }
+
+    function showLogo(url) {
+      const el = $("logoPreview");
+      el.textContent = "";
+      if (url) {
+        const img = document.createElement("img");
+        img.src = url; img.alt = "";
+        el.appendChild(img);
+      } else {
+        el.textContent = (val("sName") || "SP").split(/\s+/).map(w => w[0]).join("").slice(0, 3).toUpperCase();
+      }
+    }
+
+    // Shrinks the chosen image to a small square so it loads fast everywhere
+    $("logoFile").addEventListener("change", e => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const img = new Image();
+        img.onload = () => {
+          const size = 240, canvas = document.createElement("canvas");
+          canvas.width = size; canvas.height = size;
+          const scale = Math.min(size / img.width, size / img.height);
+          const w = img.width * scale, h = img.height * scale;
+          canvas.getContext("2d").drawImage(img, (size - w) / 2, (size - h) / 2, w, h);
+          logoData = canvas.toDataURL("image/png");
+          showLogo(logoData);
+          showMsg("Logo ready. Click Save settings to keep it.", true);
+        };
+        img.src = reader.result;
+      };
+      reader.readAsDataURL(file);
+    });
+
+    $("removeLogo").addEventListener("click", () => {
+      logoData = "";
+      $("logoFile").value = "";
+      showLogo("");
+      showMsg("Logo will be removed when you click Save settings.", true);
+    });
+
+    async function saveSettings() {
+      if (!val("sName")) { showMsg("The school name is required.", false); return; }
+      const d = {
+        school_name: val("sName"), motto: val("sMotto") || null, address: val("sAddress") || null,
+        phone: val("sPhone") || null, email: val("sEmail") || null
+      };
+      if (logoData !== null) d.logo_url = logoData || null;
+
+      const { error } = await db.from("school_settings").update(d).eq("id", 1);
+      if (error) { showMsg("Could not save: " + error.message, false); return; }
+      logoData = null;
+      showMsg("Settings saved ✔", true);
+      loadSchoolName();
+    }
+
+    // ----- Academic years (admin only) -----
+    async function loadYears() {
+      const { data, error } = await db.from("academic_years")
+        .select("id, name, start_date, end_date, is_current").order("name", { ascending: false });
+      if (error) { showMsg("Could not load years: " + error.message, false, "yMsg"); return; }
+      $("yearRows").innerHTML = data.map(y => `
+        <tr>
+          <td><b>${esc(y.name)}</b></td>
+          <td>${esc(y.start_date || "—")} to ${esc(y.end_date || "—")}</td>
+          <td>${y.is_current ? '<span class="pill approved">Current</span>' : ""}</td>
+          <td>${y.is_current ? "" : `<button class="small" onclick="setCurrent(${y.id})">Make current</button>`}</td>
+        </tr>`).join("");
+    }
+
+    async function addYear() {
+      const name = val("yName");
+      if (!name) { showMsg("Type the year, for example 2027/2028.", false, "yMsg"); return; }
+
+      const { data: year, error } = await db.from("academic_years")
+        .insert({ name: name, start_date: val("yStart") || null, end_date: val("yEnd") || null, is_current: false })
+        .select().single();
+      if (error) {
+        showMsg(error.code === "23505" ? "That year already exists." : "Could not add year: " + error.message, false, "yMsg");
+        return;
+      }
+
+      const names = [["1st Period",1],["2nd Period",1],["3rd Period",1],["1st Semester Exam",1],
+                     ["4th Period",2],["5th Period",2],["6th Period",2],["2nd Semester Exam",2]];
+      const { error: pErr } = await db.from("grading_periods").insert(
+        names.map(([n, sem], i) => ({ academic_year_id: year.id, name: n, semester: sem, sort_order: i + 1 })));
+      if (pErr) { showMsg("Year added, but periods failed: " + pErr.message, false, "yMsg"); return; }
+
+      showMsg("Year " + name + " added with its 8 grading periods ✔", true, "yMsg");
+      ["yName", "yStart", "yEnd"].forEach(id => $(id).value = "");
+      loadYears();
+    }
+
+    async function setCurrent(id) {
+      if (!confirm("Make this the current year?\n\nClasses, fees and grades belong to a year. " +
+                   "After switching, you will need to create classes and set fees for the new year.")) return;
+      const { error: e1 } = await db.from("academic_years").update({ is_current: false }).neq("id", id);
+      const { error: e2 } = await db.from("academic_years").update({ is_current: true }).eq("id", id);
+      if (e1 || e2) { showMsg("Could not switch year: " + (e1 || e2).message, false, "yMsg"); return; }
+      showMsg("Current year changed ✔", true, "yMsg");
+      loadYears();
+    }
+
+    $("saveBtn").addEventListener("click", saveSettings);
+    $("addYearBtn").addEventListener("click", addYear);
+    start();
+  </script>
+    <script src="backup.js"></script>
+</body>
+</html>

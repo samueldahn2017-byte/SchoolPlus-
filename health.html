@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SchoolPlus · Health</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>🩺 Health · <span class="school-name">SchoolPlus</span></h1>
+    <button onclick="location.href='dashboard.html'">← Dashboard</button>
+  </header>
+
+  <main>
+    <div class="card">
+      <div class="form-row">
+        <div><label for="find">Find student</label><input id="find" placeholder="Type a name or student number…"></div>
+        <div><label for="pick">Student</label><select id="pick"></select></div>
+        <div><button id="openBtn">Open health record</button></div>
+      </div>
+    </div>
+    <p id="msg" class="error"></p>
+
+    <div id="record" style="display:none">
+      <div class="card">
+        <h3 id="hName"></h3>
+        <div class="sub" id="hSub" style="margin-bottom:12px"></div>
+        <div class="form-row">
+          <div><label for="hBlood">Blood group</label>
+            <select id="hBlood">
+              <option value="">Unknown</option><option>A+</option><option>A-</option><option>B+</option><option>B-</option>
+              <option>AB+</option><option>AB-</option><option>O+</option><option>O-</option>
+            </select></div>
+          <div><label for="hAllergies">Allergies</label><input id="hAllergies" placeholder="e.g. Penicillin, peanuts"></div>
+          <div><label for="hConditions">Medical conditions</label><input id="hConditions" placeholder="e.g. Asthma, sickle cell"></div>
+          <div><label for="hEName">Emergency contact name</label><input id="hEName"></div>
+          <div><label for="hEPhone">Emergency contact phone</label><input id="hEPhone"></div>
+          <div class="edit-only"><button id="saveHealthBtn">Save health record</button></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Clinic visits</h3>
+        <div class="form-row edit-only">
+          <div><label for="vComplaint">Complaint *</label><input id="vComplaint" placeholder="e.g. Headache, fever"></div>
+          <div><label for="vTreatment">Treatment given</label><input id="vTreatment" placeholder="e.g. Paracetamol, rest"></div>
+          <div><label><input type="checkbox" id="vHome" style="width:auto"> Sent home</label></div>
+          <div><button id="addVisitBtn">Record visit</button></div>
+        </div>
+        <div class="table-wrap">
+          <table><thead><tr><th>Date</th><th>Complaint</th><th>Treatment</th><th>Sent home</th></tr></thead><tbody id="visitRows"></tbody></table>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Recent clinic visits (whole school)</h3>
+      <div class="table-wrap">
+        <table><thead><tr><th>Date</th><th>Student</th><th>Complaint</th><th>Treatment</th><th>Sent home</th></tr></thead><tbody id="recentRows"></tbody></table>
+      </div>
+    </div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+  <script src="config.js"></script>
+  <script>
+    const $ = id => document.getElementById(id);
+    let me = null, students = [], classes = [], current = null, canEdit = false;
+
+    async function start() {
+      loadSchoolName();
+      me = await requireRole(["nurse", "admin", "principal", "vice_principal"]);
+      if (!me) return;
+      canEdit = me.role === "nurse" || me.role === "admin";
+      if (!canEdit) document.querySelectorAll(".edit-only").forEach(e => e.style.display = "none");
+
+      const [s, c] = await Promise.all([
+        db.from("students").select("id, student_number, first_name, last_name, class_id").eq("status", "active").order("last_name"),
+        db.from("classes").select("id, name")
+      ]);
+      students = s.data || []; classes = c.data || [];
+      fillPick();
+      loadRecent();
+    }
+
+    function nameOf(id) { const s = students.find(x => x.id === id); return s ? s.first_name + " " + s.last_name : "?"; }
+    function className(id) { return (classes.find(c => c.id === id) || {}).name || "—"; }
+    function when(t) { return new Date(t).toLocaleString(); }
+
+    function fillPick() {
+      const q = val("find").toLowerCase();
+      const list = students.filter(s => (s.first_name + " " + s.last_name + " " + s.student_number).toLowerCase().includes(q)).slice(0, 50);
+      $("pick").innerHTML = list.map(s => `<option value="${s.id}">${esc(s.first_name + " " + s.last_name)} · ${esc(className(s.class_id))}</option>`).join("")
+        || '<option value="">No match</option>';
+    }
+
+    async function loadRecent() {
+      const { data } = await db.from("clinic_visits")
+        .select("student_id, visit_date, complaint, treatment, sent_home").order("visit_date", { ascending: false }).limit(20);
+      $("recentRows").innerHTML = (data || []).map(v => `<tr><td>${when(v.visit_date)}</td><td>${esc(nameOf(v.student_id))}</td>
+        <td>${esc(v.complaint || "")}</td><td>${esc(v.treatment || "")}</td><td>${v.sent_home ? "Yes" : ""}</td></tr>`).join("")
+        || '<tr><td colspan="5">No clinic visits yet.</td></tr>';
+    }
+
+    async function openRecord() {
+      const id = Number($("pick").value);
+      if (!id) { showMsg("Choose a student.", false); return; }
+      showMsg("", true);
+      current = students.find(s => s.id === id);
+
+      const [h, v] = await Promise.all([
+        db.from("student_health").select("*").eq("student_id", id).maybeSingle(),
+        db.from("clinic_visits").select("visit_date, complaint, treatment, sent_home").eq("student_id", id).order("visit_date", { ascending: false })
+      ]);
+      const r = h.data || {};
+      $("hName").textContent = current.first_name + " " + current.last_name;
+      $("hSub").textContent = className(current.class_id) + " · No. " + current.student_number;
+      $("hBlood").value = r.blood_group || "";
+      $("hAllergies").value = r.allergies || "";
+      $("hConditions").value = r.medical_conditions || "";
+      $("hEName").value = r.emergency_contact_name || "";
+      $("hEPhone").value = r.emergency_contact_phone || "";
+      ["hBlood", "hAllergies", "hConditions", "hEName", "hEPhone"].forEach(x => $(x).disabled = !canEdit);
+
+      $("visitRows").innerHTML = (v.data || []).map(x => `<tr><td>${when(x.visit_date)}</td><td>${esc(x.complaint || "")}</td>
+        <td>${esc(x.treatment || "")}</td><td>${x.sent_home ? "Yes" : ""}</td></tr>`).join("")
+        || '<tr><td colspan="4">No visits recorded.</td></tr>';
+      $("record").style.display = "block";
+      $("record").scrollIntoView({ behavior: "smooth" });
+    }
+
+    async function saveHealth() {
+      const { error } = await db.from("student_health").upsert({
+        student_id: current.id, blood_group: $("hBlood").value || null,
+        allergies: val("hAllergies") || null, medical_conditions: val("hConditions") || null,
+        emergency_contact_name: val("hEName") || null, emergency_contact_phone: val("hEPhone") || null,
+        updated_by: me.id, updated_at: new Date().toISOString()
+      }, { onConflict: "student_id" });
+      if (error) { showMsg("Could not save: " + error.message, false); return; }
+      showMsg("Health record saved ✔", true);
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+
+    async function addVisit() {
+      if (!val("vComplaint")) { showMsg("Please enter the complaint.", false); return; }
+      const { error } = await db.from("clinic_visits").insert({
+        student_id: current.id, complaint: val("vComplaint"), treatment: val("vTreatment") || null,
+        sent_home: $("vHome").checked, recorded_by: me.id
+      });
+      if (error) { showMsg("Could not record visit: " + error.message, false); return; }
+      showMsg("Clinic visit recorded ✔", true);
+      $("vComplaint").value = ""; $("vTreatment").value = ""; $("vHome").checked = false;
+      openRecord();
+      loadRecent();
+    }
+
+    $("find").addEventListener("input", fillPick);
+    $("openBtn").addEventListener("click", openRecord);
+    $("saveHealthBtn").addEventListener("click", saveHealth);
+    $("addVisitBtn").addEventListener("click", addVisit);
+    start();
+  </script>
+</body>
+</html>

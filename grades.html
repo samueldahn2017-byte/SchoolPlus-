@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SchoolPlus · Grades</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>📝 Grades · <span class="school-name">SchoolPlus</span></h1>
+    <button onclick="location.href='dashboard.html'">← Dashboard</button>
+  </header>
+
+  <main>
+    <div class="card no-print"></div>
+      <div class="form-row">
+        <div><label for="gCS">Class and subject</label><select id="gCS"></select></div>
+        <div><label for="gPeriod">Period</label><select id="gPeriod"></select></div>
+        <div><button id="loadBtn">Open grade sheet</button></div>
+      </div>
+    </div>
+
+    <p id="msg" class="error"></p>
+
+    <div id="sheet" style="display:none">
+     <h3 id="sheetTitle" style="margin:16px 0 8px"></h3>
+      <div id="lockNote" class="notice" style="display:none">🔒 This period is locked. Grades can no longer be changed.</div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>#</th><th>Student</th><th>Score (0–100)</th><th>Remarks</th></tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+      <p class="summary" id="summary" style="margin-top:10px"></p>
+      <button id="saveBtn">Save grades</button>
+      <button class="no-print" onclick="window.print()" style="background:#475569">🖨️ Print grade sheet</button>
+    </div>
+
+    <div class="card no-print" id="periodsCard" style="display:none">
+      <h3>Grading periods</h3>
+      <p class="sub" style="margin-bottom:10px">Lock a period once its grades are checked and approved. Teachers can't change grades in a locked period.</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Period</th><th>Semester</th><th>Status</th><th></th></tr></thead>
+          <tbody id="periodRows"></tbody>
+        </table>
+      </div>
+    </div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+  <script src="config.js"></script>
+  <script>
+    const $ = id => document.getElementById(id);
+    const PASS = 70;
+    let me = null, yearId = null, assignments = [], periods = [], students = [], scores = {}, canEdit = false;
+
+    async function start() {
+      loadSchoolName();
+      me = await requireRole(["teacher", "admin", "principal", "vice_principal"]);
+      if (!me) return;
+
+      const [yr, cs, cl, sub] = await Promise.all([
+        db.from("academic_years").select("id").eq("is_current", true).limit(1),
+        db.from("class_subjects").select("id, class_id, subject_id, teacher_id"),
+        db.from("classes").select("id, name, grade_level, section"),
+        db.from("subjects").select("id, name")
+      ]);
+      yearId = yr.data && yr.data[0] ? yr.data[0].id : null;
+      const classes = cl.data || [], subjects = sub.data || [];
+
+      // Teachers only see the subjects they teach
+      assignments = (cs.data || [])
+        .filter(a => me.role !== "teacher" || a.teacher_id === me.id)
+        .map(a => ({ ...a,
+          cls: classes.find(c => c.id === a.class_id) || { name: "?", grade_level: 99, section: "" },
+          subj: (subjects.find(s => s.id === a.subject_id) || {}).name || "?" }))
+        .sort((x, y) => (x.cls.grade_level - y.cls.grade_level)
+          || String(x.cls.section).localeCompare(String(y.cls.section))
+          || x.subj.localeCompare(y.subj));
+
+      if (!assignments.length) showMsg(me.role === "teacher"
+        ? "You have no subjects assigned yet. Ask the admin to assign you on the Classes page."
+        : "No subjects have been assigned to classes yet (Classes page → Subjects).", false);
+      $("gCS").innerHTML = assignments.map(a =>
+        `<option value="${a.id}">${esc(a.cls.name)} · ${esc(a.subj)}</option>`).join("");
+
+      await loadPeriods();
+      if (me.role === "principal" || me.role === "admin") $("periodsCard").style.display = "block";
+    }
+
+    async function loadPeriods() {
+      let q = db.from("grading_periods").select("id, name, semester, sort_order, is_locked").order("sort_order");
+      if (yearId) q = q.eq("academic_year_id", yearId);
+      const { data } = await q;
+      periods = data || [];
+
+      const selected = $("gPeriod").value;
+      $("gPeriod").innerHTML = periods.map(p =>
+        `<option value="${p.id}">${esc(p.name)}${p.is_locked ? " 🔒" : ""}</option>`).join("");
+      if (selected) $("gPeriod").value = selected;
+
+      $("periodRows").innerHTML = periods.map(p => `
+        <tr>
+          <td>${esc(p.name)}</td>
+          <td>${p.semester}</td>
+          <td>${p.is_locked ? "🔒 Locked" : "Open"}</td>
+          <td><button class="small ${p.is_locked ? "" : "danger"}" onclick="toggleLock(${p.id}, ${!p.is_locked})">
+            ${p.is_locked ? "Unlock" : "Lock"}</button></td>
+        </tr>`).join("");
+    }
+
+    async function toggleLock(id, lock) {
+      if (!confirm(lock ? "Lock this period? Teachers will no longer be able to change its grades."
+                        : "Unlock this period so grades can be changed again?")) return;
+      const { error } = await db.from("grading_periods").update({ is_locked: lock }).eq("id", id);
+      if (error) { showMsg("Could not change lock: " + error.message, false); return; }
+      showMsg(lock ? "Period locked 🔒" : "Period unlocked", true);
+      await loadPeriods();
+      if ($("sheet").style.display === "block") openSheet();
+    }
+
+    async function openSheet() {
+      const a = assignments.find(x => x.id === Number($("gCS").value));
+      const p = periods.find(x => x.id === Number($("gPeriod").value));
+      if (!a || !p) { showMsg("Choose a class/subject and a period.", false); return; }
+      showMsg("", true);
+
+      const { data: list, error } = await db.from("students")
+        .select("id, student_number, first_name, last_name")
+        .eq("class_id", a.class_id).eq("status", "active")
+        .order("last_name").order("first_name");
+      if (error) { showMsg("Could not load students: " + error.message, false); return; }
+      students = list;
+      scores = {};
+      students.forEach(s => scores[s.id] = { score: "", remarks: "" });
+
+      if (students.length) {
+        const { data: existing } = await db.from("grades")
+          .select("student_id, score, remarks")
+          .eq("class_subject_id", a.id).eq("grading_period_id", p.id);
+        (existing || []).forEach(g => scores[g.student_id] = { score: g.score ?? "", remarks: g.remarks || "" });
+      }
+
+      canEdit = (me.role === "teacher" || me.role === "admin") && !p.is_locked;
+      $("lockNote").style.display = p.is_locked ? "block" : "none";
+      $("saveBtn").style.display = canEdit ? "" : "none";
+      $("sheetTitle").textContent = a.cls.name + " · " + a.subj + " · " + p.name;
+      $("sheet").style.display = "block";
+      draw();
+    }
+
+    function draw() {
+      $("rows").innerHTML = students.map((s, i) => {
+        const sc = scores[s.id].score;
+        return `<tr>
+          <td>${i + 1}</td>
+          <td><b>${esc(s.first_name + " " + s.last_name)}</b><div class="sub">${esc(s.student_number)}</div></td>
+          <td><input class="score ${sc !== "" && Number(sc) < PASS ? "low" : ""}" type="number" min="0" max="100" step="0.5"
+               value="${esc(sc)}" ${canEdit ? "" : "disabled"} oninput="setScore(${s.id}, this)"></td>
+          <td><input value="${esc(scores[s.id].remarks)}" placeholder="Optional" ${canEdit ? "" : "disabled"}
+               onchange="scores[${s.id}].remarks = this.value"></td>
+        </tr>`;
+      }).join("") || '<tr><td colspan="4">No active students in this class.</td></tr>';
+      summary();
+    }
+
+    function setScore(id, input) {
+      scores[id].score = input.value;
+      input.classList.toggle("low", input.value !== "" && Number(input.value) < PASS);
+      summary();
+    }
+
+    function summary() {
+      const vals = Object.values(scores).map(x => x.score)
+        .filter(v => v !== "" && !isNaN(v)).map(Number);
+      if (!vals.length) { $("summary").textContent = "No scores entered yet."; return; }
+      const avg = vals.reduce((a, b) => a + b, 0) / vals.length;
+      $("summary").textContent = `Entered ${vals.length} of ${students.length} · Class average ${avg.toFixed(1)}` +
+        ` · Highest ${Math.max(...vals)} · Lowest ${Math.min(...vals)} · Below ${PASS}: ${vals.filter(v => v < PASS).length}`;
+    }
+
+    async function save() {
+      const csId = Number($("gCS").value), pId = Number($("gPeriod").value);
+      const rows = [];
+      for (const s of students) {
+        const v = scores[s.id].score;
+        if (v === "" || v === null) continue;
+        const n = Number(v);
+        if (isNaN(n) || n < 0 || n > 100) {
+          showMsg(`The score for ${s.first_name} ${s.last_name} must be between 0 and 100.`, false); return;
+        }
+        rows.push({ student_id: s.id, class_subject_id: csId, grading_period_id: pId, score: n,
+                    remarks: (scores[s.id].remarks || "").trim() || null, entered_by: me.id });
+      }
+      if (!rows.length) { showMsg("Enter at least one score first.", false); return; }
+
+      $("saveBtn").disabled = true; $("saveBtn").textContent = "Saving…";
+      const { error } = await db.from("grades")
+        .upsert(rows, { onConflict: "student_id,class_subject_id,grading_period_id" });
+      $("saveBtn").disabled = false; $("saveBtn").textContent = "Save grades";
+
+      if (error) { showMsg("Could not save: " + error.message, false); return; }
+      showMsg(`Grades saved for ${rows.length} students ✔`, true);
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+
+    $("loadBtn").addEventListener("click", openSheet);
+    $("saveBtn").addEventListener("click", save);
+    start();
+  </script>
+</body>
+</html>

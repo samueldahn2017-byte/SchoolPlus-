@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SchoolPlus · Dashboard</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>🎓 <span class="school-name">SchoolPlus</span></h1>
+    <button id="logoutBtn">Log out</button>
+  </header>
+
+  <main>
+    <div class="hero">
+      <div class="hero-small" id="greet">Welcome</div>
+      <h2 id="welcome">Loading…</h2>
+      <span class="role-badge" id="role"></span>
+      <div class="hero-date" id="today"></div>
+    </div>
+    <div id="content"></div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+  <script src="config.js"></script>
+  <script>
+    async function start() {
+      loadSchoolName();
+
+      const hour = new Date().getHours();
+      document.getElementById("greet").textContent =
+        hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening";
+      document.getElementById("today").textContent =
+        new Date().toLocaleDateString(undefined, { weekday: "long", year: "numeric", month: "long", day: "numeric" });
+
+      const session = await freshSession();
+      if (!session) { window.location.href = "index.html"; return; }
+
+      const { data: profile, error: profileError } = await db.from("profiles")
+        .select("full_name, role, is_active").eq("id", session.user.id).single();
+
+      const content = document.getElementById("content");
+      if (!profile) {
+        if (profileError && /jwt/i.test(profileError.message)) {
+          await db.auth.signOut();
+          window.location.href = "index.html";
+          return;
+        }
+        content.innerHTML = '<div class="notice">Your profile was not found. ' + (profileError ? profileError.message : '') + '</div>';
+        return;
+      }
+
+      if (!profile.is_active) {
+        await db.auth.signOut();
+        content.innerHTML = '<div class="notice">Your account has been deactivated. Please contact the school admin.</div>';
+        return;
+      }
+
+      document.getElementById("welcome").textContent = profile.full_name;
+      document.getElementById("role").textContent = profile.role.replace("_", " ");
+
+      if (profile.role === "pending") {
+        content.innerHTML = '<div class="notice">Your account is waiting for the school admin to assign your role.</div>';
+        return;
+      }
+
+      const tiles = (MENUS[profile.role] || []).map(name => {
+        const page = pageFor(profile.role, name);
+        const icon = ICONS[name] || "📁";
+        return page
+          ? `<a class="tile" href="${page}"><div class="icon">${icon}</div><div class="name">${esc(name)}</div></a>`
+          : `<div class="tile"><div class="icon">${icon}</div><div class="name">${esc(name)}</div><div class="soon">Coming soon</div></div>`;
+      }).join("");
+      content.innerHTML = `<div class="tiles">${tiles}</div>`;
+
+      // Latest announcements for this user
+      const { data: news } = await db.from("announcements")
+        .select("title, body, created_at").order("created_at", { ascending: false }).limit(3);
+      if (news && news.length) {
+        content.innerHTML += `<div class="card"><h3>📢 Latest announcements</h3>` +
+          news.map(n => `<div style="margin-top:12px"><b>${esc(n.title)}</b>
+            <span class="sub"> · ${new Date(n.created_at).toLocaleDateString()}</span>
+            <div class="ann-body">${esc(n.body.length > 160 ? n.body.slice(0, 160) + "…" : n.body)}</div></div>`).join("") +
+          `<p style="margin-top:12px"><a href="announcements.html">See all announcements →</a></p></div>`;
+      }
+    }
+
+    document.getElementById("logoutBtn").addEventListener("click", async () => {
+      await db.auth.signOut();
+      window.location.href = "index.html";
+    });
+
+    start();
+  </script>
+</body>
+</html>

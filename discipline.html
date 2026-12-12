@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SchoolPlus · Discipline</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>⚖️ Discipline · <span class="school-name">SchoolPlus</span></h1>
+    <button onclick="location.href='dashboard.html'">← Dashboard</button>
+  </header>
+
+  <main>
+    <div class="card" id="addCard" style="display:none">
+      <h3>Record an incident</h3>
+      <div class="form-row">
+        <div><label for="find">Find student</label><input id="find" placeholder="Type a name…"></div>
+        <div><label for="pick">Student *</label><select id="pick"></select></div>
+        <div><label for="dDate">Date</label><input id="dDate" type="date"></div>
+        <div><label for="dAction">Action taken</label><select id="dAction"></select></div>
+        <div><label><input type="checkbox" id="dNotified" style="width:auto"> Parent informed</label></div>
+      </div>
+      <label for="dIncident">What happened? *</label>
+      <textarea id="dIncident" rows="3" placeholder="Describe the incident clearly and factually."></textarea>
+      <button id="addBtn">Save record</button>
+    </div>
+
+    <input id="search" placeholder="Search by student or incident…" style="margin-top:20px">
+    <p id="msg" class="error"></p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Date</th><th>Student</th><th>Incident</th><th>Action</th><th>Parent informed</th><th>Reported by</th><th></th></tr></thead>
+        <tbody id="rows"><tr><td colspan="7">Loading…</td></tr></tbody>
+      </table>
+    </div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+  <script src="config.js"></script>
+  <script>
+    const $ = id => document.getElementById(id);
+    const ACTIONS = ["Verbal warning", "Written warning", "Detention", "Parent meeting", "Counselling", "Suspension", "Other"];
+    let me = null, students = [], records = [], names = {}, canAdd = false, canEdit = false;
+
+    async function start() {
+      loadSchoolName();
+      me = await requireRole(["teacher", "vice_principal", "principal", "admin"]);
+      if (!me) return;
+      canAdd = me.role !== "principal";
+      canEdit = me.role === "vice_principal" || me.role === "admin";
+      if (canAdd) $("addCard").style.display = "block";
+      $("dDate").value = new Date().toISOString().slice(0, 10);
+      $("dAction").innerHTML = ACTIONS.map(a => `<option>${a}</option>`).join("");
+
+      const { data } = await db.from("students").select("id, first_name, last_name, student_number, status").order("last_name");
+      students = data || [];
+      fillPick();
+      load();
+    }
+
+    const studentName = id => { const s = students.find(x => x.id === id); return s ? s.first_name + " " + s.last_name : "?"; };
+
+    function fillPick() {
+      const q = val("find").toLowerCase();
+      $("pick").innerHTML = students.filter(s => s.status === "active" &&
+          (s.first_name + " " + s.last_name + " " + s.student_number).toLowerCase().includes(q)).slice(0, 60)
+        .map(s => `<option value="${s.id}">${esc(s.first_name + " " + s.last_name)} · ${esc(s.student_number)}</option>`).join("")
+        || '<option value="">No match</option>';
+    }
+
+    async function load() {
+      const { data, error } = await db.from("discipline_records")
+        .select("id, student_id, incident_date, incident, action_taken, parent_notified, reported_by")
+        .order("incident_date", { ascending: false }).order("id", { ascending: false }).limit(200);
+      if (error) { showMsg("Could not load records: " + error.message, false); return; }
+      records = data || [];
+      const ids = [...new Set(records.map(r => r.reported_by).filter(Boolean))];
+      if (ids.length) {
+        const { data: p } = await db.from("profiles").select("id, full_name").in("id", ids);
+        (p || []).forEach(x => names[x.id] = x.full_name);
+      }
+      draw();
+    }
+
+    function draw() {
+      const q = val("search").toLowerCase();
+      const list = records.filter(r => (studentName(r.student_id) + " " + r.incident).toLowerCase().includes(q));
+      $("rows").innerHTML = list.map(r => {
+        const opts = [...new Set([...ACTIONS, r.action_taken].filter(Boolean))];
+        return `<tr>
+          <td>${esc(r.incident_date)}</td>
+          <td><b>${esc(studentName(r.student_id))}</b></td>
+          <td style="max-width:280px">${esc(r.incident)}</td>
+          <td>${canEdit
+            ? `<select id="act-${r.id}">${opts.map(a => `<option ${a === r.action_taken ? "selected" : ""}>${esc(a)}</option>`).join("")}</select>`
+            : esc(r.action_taken || "—")}</td>
+          <td>${canEdit ? `<input type="checkbox" id="pn-${r.id}" ${r.parent_notified ? "checked" : ""}>` : (r.parent_notified ? "✔" : "—")}</td>
+          <td>${esc(names[r.reported_by] || "—")}</td>
+          <td class="actions">${canEdit ? `<button class="small" onclick="saveRow(${r.id})">Save</button>
+            <button class="small danger" onclick="removeRow(${r.id})">Delete</button>` : ""}</td>
+        </tr>`;
+      }).join("") || '<tr><td colspan="7">No discipline records yet.</td></tr>';
+    }
+
+    async function addRecord() {
+      const sid = Number($("pick").value), incident = $("dIncident").value.trim();
+      if (!sid || !incident) { showMsg("Choose a student and describe what happened.", false); return; }
+      const { error } = await db.from("discipline_records").insert({
+        student_id: sid, incident_date: val("dDate") || null, incident: incident,
+        action_taken: $("dAction").value, parent_notified: $("dNotified").checked, reported_by: me.id
+      });
+      if (error) { showMsg("Could not save: " + error.message, false); return; }
+      showMsg("Record saved ✔", true);
+      $("dIncident").value = ""; $("dNotified").checked = false;
+      load();
+    }
+
+    async function saveRow(id) {
+      const { error } = await db.from("discipline_records")
+        .update({ action_taken: $("act-" + id).value, parent_notified: $("pn-" + id).checked }).eq("id", id);
+      if (error) { showMsg("Could not save: " + error.message, false); return; }
+      showMsg("Record updated ✔", true);
+    }
+
+    async function removeRow(id) {
+      if (!confirm("Delete this discipline record?")) return;
+      const { error } = await db.from("discipline_records").delete().eq("id", id);
+      if (error) { showMsg("Could not delete: " + error.message, false); return; }
+      showMsg("Record deleted ✔", true);
+      load();
+    }
+
+    $("find").addEventListener("input", fillPick);
+    $("search").addEventListener("input", draw);
+    $("addBtn").addEventListener("click", addRecord);
+    start();
+  </script>
+</body>
+</html>

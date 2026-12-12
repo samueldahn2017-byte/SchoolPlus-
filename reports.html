@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SchoolPlus · Reports</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>📊 Reports · <span class="school-name">SchoolPlus</span></h1>
+    <button onclick="location.href='dashboard.html'">← Dashboard</button>
+  </header>
+
+  <main>
+    <div class="only-print">
+      <div class="print-head">
+        <div class="ph-logo school-logo"></div>
+        <div class="ph-text">
+          <h2 class="school-name">SchoolPlus</h2>
+          <div class="ph-motto school-motto"></div>
+          <div class="ph-contact school-contact"></div>
+        </div>
+      </div>
+      <div class="ph-band">SCHOOL REPORT</div>
+    </div>
+
+    <div class="actions" style="justify-content:space-between;align-items:center">
+      <p>Academic year: <b id="year">…</b> · Updated <span id="now"></span></p>
+      <button class="small no-print" onclick="window.print()">🖨️ Print report</button>
+    </div>
+    <p id="msg" class="error"></p>
+
+    <div class="stats" id="kpis"><div class="stat">Loading…</div></div>
+
+    <div class="card academic">
+      <h3>Enrollment by class</h3>
+      <div class="chart-box"><canvas id="cEnroll"></canvas></div>
+    </div>
+
+    <div class="card academic">
+      <h3>Attendance rate, last 30 days</h3>
+      <div class="chart-box"><canvas id="cAttend"></canvas></div>
+      <div class="table-wrap">
+        <table><thead><tr><th>Class</th><th>Attendance rate (30 days)</th></tr></thead><tbody id="attRows"></tbody></table>
+      </div>
+    </div>
+
+    <div class="card finance">
+      <h3>Fees collected by month</h3>
+      <div class="chart-box"><canvas id="cFees"></canvas></div>
+    </div>
+
+    <div class="card finance">
+      <h3>Payments by method</h3>
+      <div class="chart-box small-chart"><canvas id="cMethod"></canvas></div>
+    </div>
+
+    <div class="card academic">
+      <h3>Top 10 students (yearly average)</h3>
+      <div class="table-wrap">
+        <table><thead><tr><th>#</th><th>Student</th><th>Class</th><th>Average</th></tr></thead><tbody id="topRows"></tbody></table>
+      </div>
+    </div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.js"></script>
+  <script src="config.js"></script>
+  <script>
+    const $ = id => document.getElementById(id);
+    const BLUE = "#1e3a8a", GREEN = "#16a34a", AMBER = "#f59e0b", SKY = "#3b82f6", PINK = "#db2777", GREY = "#9ca3af";
+    let me = null, classes = [];
+
+    async function start() {
+      loadSchoolName();
+      me = await requireRole(["admin", "principal", "vice_principal", "accountant"]);
+      if (!me) return;
+      const academic = me.role !== "accountant";
+      if (!academic) document.querySelectorAll(".academic").forEach(e => e.style.display = "none");
+      $("now").textContent = new Date().toLocaleString();
+
+      const [yr, cl] = await Promise.all([
+        db.from("academic_years").select("name").eq("is_current", true).limit(1),
+        db.from("classes").select("id, name, grade_level, section").order("grade_level").order("section")
+      ]);
+      $("year").textContent = yr.data && yr.data[0] ? yr.data[0].name : "—";
+      classes = cl.data || [];
+
+      try {
+        const kpis = [];
+        if (academic) kpis.push(...await academicReports());
+        kpis.push(...await financeReports());
+        $("kpis").innerHTML = kpis.map(([label, value, sub]) => `
+          <div class="stat"><div class="label">${label}</div><div class="value">${value}</div>
+          ${sub ? `<div class="sub">${sub}</div>` : ""}</div>`).join("");
+      } catch (err) {
+        showMsg("Could not build reports: " + err.message, false);
+      }
+    }
+
+    function className(id) { return (classes.find(c => c.id === id) || {}).name || "—"; }
+
+    async function academicReports() {
+      const since = new Date(Date.now() - 30 * 864e5).toISOString().slice(0, 10);
+      const [enr, daily, byClass, top, teachers, parents, below] = await Promise.all([
+        db.from("report_enrollment").select("class_id, gender, students"),
+        db.from("report_attendance_daily").select("*").gte("date", since).order("date"),
+        db.from("report_attendance_by_class").select("class_id, total, attended").gte("date", since),
+        db.from("report_student_averages").select("student_id, average").order("average", { ascending: false }).limit(10),
+        db.from("profiles").select("id", { count: "exact", head: true }).eq("role", "teacher").eq("is_active", true),
+        db.from("parents").select("id", { count: "exact", head: true }),
+        db.from("report_student_averages").select("student_id", { count: "exact", head: true }).lt("average", 70)
+      ]);
+      if (enr.error) throw enr.error;
+
+      // ----- Enrollment -----
+      const e = enr.data || [];
+      const sumWhere = f => e.filter(f).reduce((s, x) => s + x.students, 0);
+      const total = sumWhere(() => true), boys = sumWhere(x => x.gender === "Male"), girls = sumWhere(x => x.gender === "Female");
+      const used = classes.filter(c => e.some(x => x.class_id === c.id));
+      const count = (cid, g) => (e.find(x => x.class_id === cid && x.gender === g) || {}).students || 0;
+      new Chart($("cEnroll"), {
+        type: "bar",
+        data: {
+          labels: used.map(c => c.name),
+          datasets: [
+            { label: "Boys", data: used.map(c => count(c.id, "Male")), backgroundColor: SKY },
+            { label: "Girls", data: used.map(c => count(c.id, "Female")), backgroundColor: PINK },
+            { label: "Not recorded", data: used.map(c => count(c.id, "Unknown")), backgroundColor: GREY }
+          ]
+        },
+        options: { responsive: true, maintainAspectRatio: false,
+          scales: { x: { stacked: true }, y: { stacked: true, beginAtZero: true, ticks: { precision: 0 } } } }
+      });
+
+      // ----- Attendance -----
+      const d = daily.data || [];
+      const rate = x => x.total ? Math.round((x.present + x.late) / x.total * 100) : 0;
+      new Chart($("cAttend"), {
+        type: "line",
+        data: { labels: d.map(x => x.date.slice(5)),
+          datasets: [{ label: "Attendance %", data: d.map(rate), borderColor: GREEN,
+            backgroundColor: "rgba(22,163,74,.15)", fill: true, tension: .3 }] },
+        options: { responsive: true, maintainAspectRatio: false, scales: { y: { min: 0, max: 100 } } }
+      });
+      const allTotal = d.reduce((s, x) => s + x.total, 0);
+      const allAttended = d.reduce((s, x) => s + x.present + x.late, 0);
+
+      const bc = {};
+      (byClass.data || []).forEach(r => {
+        bc[r.class_id] = bc[r.class_id] || { t: 0, a: 0 };
+        bc[r.class_id].t += r.total; bc[r.class_id].a += r.attended;
+      });
+      $("attRows").innerHTML = classes.filter(c => bc[c.id]).map(c => {
+        const p = Math.round(bc[c.id].a / bc[c.id].t * 100);
+        return `<tr><td>${esc(c.name)}</td><td class="${p < 80 ? "owing" : ""}">${p}%</td></tr>`;
+      }).join("") || '<tr><td colspan="2">No attendance recorded in the last 30 days.</td></tr>';
+
+      // ----- Top students -----
+      const t = top.data || [];
+      if (t.length) {
+        const { data: st } = await db.from("students").select("id, first_name, last_name, class_id")
+          .in("id", t.map(x => x.student_id));
+        $("topRows").innerHTML = t.map((x, i) => {
+          const s = (st || []).find(y => y.id === x.student_id) || {};
+          return `<tr><td>${i + 1}</td><td><b>${esc((s.first_name || "") + " " + (s.last_name || ""))}</b></td>
+            <td>${esc(className(s.class_id))}</td><td class="${x.average < 70 ? "owing" : ""}">${x.average}</td></tr>`;
+        }).join("");
+      } else {
+        $("topRows").innerHTML = '<tr><td colspan="4">No grades entered this year yet.</td></tr>';
+      }
+
+      return [
+        ["Active students", total, `${boys} boys · ${girls} girls`],
+        ["Teachers", teachers.count ?? 0, ""],
+        ["Parents", parents.count ?? 0, ""],
+        ["Attendance (30 days)", allTotal ? Math.round(allAttended / allTotal * 100) + "%" : "—", ""],
+        ["Below 70 average", below.count ?? 0, "students this year"]
+      ];
+    }
+
+    async function financeReports() {
+      const [tot, monthly] = await Promise.all([
+        db.from("report_fee_totals").select("*").single(),
+        db.from("report_payments_monthly").select("month, method, total").order("month")
+      ]);
+      if (tot.error) throw tot.error;
+
+      const t = tot.data || {};
+      const expected = Number(t.billed || 0) - Number(t.discounts || 0);
+      const paid = Number(t.paid || 0);
+      const m = monthly.data || [];
+
+      const months = [...new Set(m.map(x => x.month))].slice(-12);
+      const sumMonth = mo => m.filter(x => x.month === mo).reduce((s, x) => s + Number(x.total), 0);
+      new Chart($("cFees"), {
+        type: "bar",
+        data: { labels: months, datasets: [{ label: "Collected (" + CURRENCY + ")", data: months.map(sumMonth), backgroundColor: BLUE }] },
+        options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true } } }
+      });
+
+      const methods = ["cash", "mobile_money", "bank", "cheque"];
+      new Chart($("cMethod"), {
+        type: "doughnut",
+        data: { labels: ["Cash", "Mobile money", "Bank", "Cheque"],
+          datasets: [{ data: methods.map(k => m.filter(x => x.method === k).reduce((s, x) => s + Number(x.total), 0)),
+            backgroundColor: [GREEN, AMBER, BLUE, GREY] }] },
+        options: { responsive: true, maintainAspectRatio: false }
+      });
+
+      return [
+        ["Fees expected", formatMoney(expected), "after discounts"],
+        ["Fees collected", formatMoney(paid), expected ? Math.round(paid / expected * 100) + "% collected" : ""],
+        ["Outstanding", formatMoney(expected - paid), ""]
+      ];
+    }
+
+    start();
+  </script>
+</body>
+</html>

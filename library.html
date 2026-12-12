@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SchoolPlus · Library</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>📖 Library · <span class="school-name">SchoolPlus</span></h1>
+    <button onclick="location.href='dashboard.html'">← Dashboard</button>
+  </header>
+
+  <main>
+    <p id="msg" class="error"></p>
+
+    <!-- Student view -->
+    <div class="card" id="myCard" style="display:none">
+      <h3>My borrowed books</h3>
+      <div class="table-wrap">
+        <table><thead><tr><th>Book</th><th>Borrowed</th><th>Due</th><th>Status</th></tr></thead><tbody id="myRows"></tbody></table>
+      </div>
+    </div>
+
+    <!-- Staff view -->
+    <div id="staffView" style="display:none">
+      <div class="card edit-only">
+        <h3>Lend a book</h3>
+        <div class="form-row">
+          <div><label for="lBook">Book</label><select id="lBook"></select></div>
+          <div><label for="lFind">Find student</label><input id="lFind" placeholder="Type a name…"></div>
+          <div><label for="lStudent">Student</label><select id="lStudent"></select></div>
+          <div><label for="lDue">Due date</label><input id="lDue" type="date"></div>
+          <div><button id="lendBtn">Lend book</button></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Books on loan</h3>
+        <label style="font-weight:normal"><input type="checkbox" id="overdueOnly" style="width:auto"> Show overdue only</label>
+        <p class="summary" id="loanTotals" style="margin-top:6px"></p>
+        <div class="table-wrap">
+          <table><thead><tr><th>Book</th><th>Student</th><th>Borrowed</th><th>Due</th><th></th></tr></thead><tbody id="loanRows"></tbody></table>
+        </div>
+      </div>
+
+      <div class="card edit-only">
+        <h3>Add a book</h3>
+        <div class="form-row">
+          <div><label for="bTitle">Title *</label><input id="bTitle"></div>
+          <div><label for="bAuthor">Author</label><input id="bAuthor"></div>
+          <div><label for="bCategory">Category</label><input id="bCategory" placeholder="e.g. Science, Novel"></div>
+          <div><label for="bIsbn">ISBN</label><input id="bIsbn"></div>
+          <div><label for="bCopies">Copies</label><input id="bCopies" type="number" min="1" value="1"></div>
+          <div><button id="addBookBtn">Add book</button></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>All books</h3>
+        <input id="bSearch" placeholder="Search by title, author or category…">
+        <div class="table-wrap">
+          <table><thead><tr><th>Title</th><th>Author</th><th>Category</th><th>Copies</th><th>Available</th><th></th></tr></thead><tbody id="bookRows"></tbody></table>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+  <script src="config.js"></script>
+  <script>
+    const $ = id => document.getElementById(id);
+    const today = () => new Date().toISOString().slice(0, 10);
+    let me = null, books = [], loans = [], students = [], canEdit = false;
+
+    async function start() {
+      loadSchoolName();
+      me = await requireRole(["librarian", "admin", "principal", "vice_principal", "student"]);
+      if (!me) return;
+
+      if (me.role === "student") { $("myCard").style.display = "block"; loadMine(); return; }
+
+      $("staffView").style.display = "block";
+      canEdit = me.role === "librarian" || me.role === "admin";
+      if (!canEdit) document.querySelectorAll(".edit-only").forEach(e => e.style.display = "none");
+      $("lDue").value = new Date(Date.now() + 14 * 864e5).toISOString().slice(0, 10);
+
+      const { data } = await db.from("students").select("id, first_name, last_name, student_number").eq("status", "active").order("last_name");
+      students = data || [];
+      fillStudents();
+      loadAll();
+    }
+
+    async function loadMine() {
+      const { data: st } = await db.from("students").select("id").eq("profile_id", me.id).maybeSingle();
+      if (!st) { $("myRows").innerHTML = '<tr><td colspan="4">Your student record is not linked to this login yet.</td></tr>'; return; }
+      const [l, b] = await Promise.all([
+        db.from("book_loans").select("book_id, borrowed_on, due_on, returned_on").eq("student_id", st.id).order("borrowed_on", { ascending: false }),
+        db.from("books").select("id, title")
+      ]);
+      const title = id => ((b.data || []).find(x => x.id === id) || {}).title || "?";
+      $("myRows").innerHTML = (l.data || []).map(x => `<tr><td>${esc(title(x.book_id))}</td><td>${x.borrowed_on}</td><td>${x.due_on || "—"}</td>
+        <td>${x.returned_on ? "Returned" : (x.due_on && x.due_on < today() ? '<span class="owing">Overdue</span>' : "On loan")}</td></tr>`).join("")
+        || '<tr><td colspan="4">You have not borrowed any books.</td></tr>';
+    }
+
+    function studentName(id) { const s = students.find(x => x.id === id); return s ? s.first_name + " " + s.last_name : "?"; }
+    function bookTitle(id) { return (books.find(b => b.id === id) || {}).title || "?"; }
+    function onLoan(bookId) { return loans.filter(l => l.book_id === bookId).length; }
+
+    function fillStudents() {
+      const q = val("lFind").toLowerCase();
+      $("lStudent").innerHTML = students.filter(s => (s.first_name + " " + s.last_name + " " + s.student_number).toLowerCase().includes(q))
+        .slice(0, 50).map(s => `<option value="${s.id}">${esc(s.first_name + " " + s.last_name)} · ${esc(s.student_number)}</option>`).join("")
+        || '<option value="">No match</option>';
+    }
+
+    async function loadAll() {
+      const [b, l] = await Promise.all([
+        db.from("books").select("id, title, author, category, isbn, copies_total").order("title"),
+        db.from("book_loans").select("id, book_id, student_id, borrowed_on, due_on").is("returned_on", null).order("due_on")
+      ]);
+      if (b.error) { showMsg("Could not load books: " + b.error.message, false); return; }
+      books = b.data || []; loans = l.data || [];
+      $("lBook").innerHTML = books.filter(x => x.copies_total - onLoan(x.id) > 0)
+        .map(x => `<option value="${x.id}">${esc(x.title)} (${x.copies_total - onLoan(x.id)} available)</option>`).join("")
+        || '<option value="">No books available</option>';
+      drawBooks(); drawLoans();
+    }
+
+    function drawBooks() {
+      const q = val("bSearch").toLowerCase();
+      $("bookRows").innerHTML = books.filter(b => (b.title + " " + (b.author || "") + " " + (b.category || "")).toLowerCase().includes(q))
+        .map(b => {
+          const avail = b.copies_total - onLoan(b.id);
+          return `<tr><td><b>${esc(b.title)}</b>${b.isbn ? `<div class="sub">ISBN ${esc(b.isbn)}</div>` : ""}</td>
+            <td>${esc(b.author || "")}</td><td>${esc(b.category || "")}</td><td>${b.copies_total}</td>
+            <td class="${avail === 0 ? "owing" : ""}">${avail}</td>
+            <td>${canEdit ? `<button class="small danger" onclick="removeBook(${b.id})">Delete</button>` : ""}</td></tr>`;
+        }).join("") || '<tr><td colspan="6">No books yet.</td></tr>';
+    }
+
+    function drawLoans() {
+      const only = $("overdueOnly").checked;
+      const overdue = loans.filter(l => l.due_on && l.due_on < today());
+      $("loanTotals").textContent = `${loans.length} book(s) on loan · ${overdue.length} overdue`;
+      $("loanRows").innerHTML = (only ? overdue : loans).map(l => {
+        const late = l.due_on && l.due_on < today();
+        return `<tr><td>${esc(bookTitle(l.book_id))}</td><td>${esc(studentName(l.student_id))}</td><td>${l.borrowed_on}</td>
+          <td class="${late ? "owing" : ""}">${l.due_on || "—"}${late ? " (overdue)" : ""}</td>
+          <td>${canEdit ? `<button class="small" onclick="returnBook(${l.id})">Returned</button>` : ""}</td></tr>`;
+      }).join("") || `<tr><td colspan="5">${only ? "No overdue books. 🎉" : "No books on loan."}</td></tr>`;
+    }
+
+    async function addBook() {
+      if (!val("bTitle")) { showMsg("Please enter the book title.", false); return; }
+      const { error } = await db.from("books").insert({
+        title: val("bTitle"), author: val("bAuthor") || null, category: val("bCategory") || null,
+        isbn: val("bIsbn") || null, copies_total: Math.max(1, Number(val("bCopies")) || 1)
+      });
+      if (error) { showMsg("Could not add book: " + error.message, false); return; }
+      showMsg("Book added ✔", true);
+      ["bTitle", "bAuthor", "bCategory", "bIsbn"].forEach(id => $(id).value = ""); $("bCopies").value = 1;
+      loadAll();
+    }
+
+    async function removeBook(id) {
+      if (!confirm("Delete this book? Its loan history will also be removed.")) return;
+      const { error } = await db.from("books").delete().eq("id", id);
+      if (error) { showMsg("Could not delete: " + error.message, false); return; }
+      showMsg("Book deleted ✔", true);
+      loadAll();
+    }
+
+    async function lend() {
+      const bookId = Number($("lBook").value), studentId = Number($("lStudent").value);
+      if (!bookId || !studentId) { showMsg("Choose a book and a student.", false); return; }
+      const { error } = await db.from("book_loans").insert({
+        book_id: bookId, student_id: studentId, due_on: val("lDue") || null, issued_by: me.id
+      });
+      if (error) { showMsg("Could not lend book: " + error.message, false); return; }
+      showMsg("Book lent ✔", true);
+      loadAll();
+    }
+
+    async function returnBook(id) {
+      const { error } = await db.from("book_loans").update({ returned_on: today() }).eq("id", id);
+      if (error) { showMsg("Could not update: " + error.message, false); return; }
+      showMsg("Book returned ✔", true);
+      loadAll();
+    }
+
+    $("lFind").addEventListener("input", fillStudents);
+    $("lendBtn").addEventListener("click", lend);
+    $("addBookBtn").addEventListener("click", addBook);
+    $("bSearch").addEventListener("input", drawBooks);
+    $("overdueOnly").addEventListener("change", drawLoans);
+    start();
+  </script>
+</body>
+</html>

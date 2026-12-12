@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SchoolPlus · Staff</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>🧑‍🏫 Staff · <span class="school-name">SchoolPlus</span></h1>
+    <button onclick="location.href='dashboard.html'">← Dashboard</button>
+  </header>
+
+  <main>
+    <div class="card" id="staffForm" style="display:none">
+      <h3 id="formTitle">Add a staff record</h3>
+      <p class="sub" style="margin-bottom:10px">First create the person's login (Supabase → Authentication → Add user)
+        and give them a role on the Users page. Then add their staff details here.</p>
+      <div class="form-row">
+        <div><label for="tAccount">Staff member *</label><select id="tAccount"></select></div>
+        <div><label for="tNumber">Staff number *</label><input id="tNumber"></div>
+        <div><label for="tDept">Department</label><select id="tDept"></select></div>
+        <div><label for="tPosition">Position</label><input id="tPosition" placeholder="e.g. Mathematics Teacher"></div>
+        <div><label for="tQual">Qualification</label><input id="tQual" placeholder="e.g. B.Sc. Education"></div>
+        <div><label for="tHired">Hire date</label><input id="tHired" type="date"></div>
+        <div><label for="tSalary">Monthly salary</label><input id="tSalary" type="number" min="0" step="0.01"></div>
+        <div><label for="tStatus">Status</label>
+          <select id="tStatus">
+            <option value="active">Active</option><option value="on_leave">On leave</option>
+            <option value="resigned">Resigned</option><option value="retired">Retired</option>
+          </select></div>
+        <div class="actions">
+          <button id="saveBtn">Add staff</button>
+          <button id="cancelBtn" class="danger" style="display:none">Cancel</button>
+        </div>
+      </div>
+    </div>
+
+    <input id="search" placeholder="Search staff by name or number…" style="margin-top:20px">
+    <p id="msg" class="error"></p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>No.</th><th>Name</th><th>Role</th><th>Position</th><th>Department</th><th class="sal">Salary</th><th>Status</th><th></th></tr></thead>
+        <tbody id="rows"><tr><td colspan="8">Loading…</td></tr></tbody>
+      </table>
+    </div>
+
+    <div class="card" id="payrollCard" style="display:none">
+      <h3>Payroll</h3>
+      <div class="form-row">
+        <div><label for="pMonth">Month</label><input id="pMonth" type="month"></div>
+        <div><button id="genBtn">Prepare payroll for this month</button></div>
+      </div>
+      <p class="summary" id="payTotals" style="margin-top:10px"></p>
+      <p id="pMsg" class="error"></p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Staff</th><th>Gross</th><th>Deductions</th><th>Net pay</th><th>Status</th><th></th></tr></thead>
+          <tbody id="payRows"></tbody>
+        </table>
+      </div>
+    </div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+  <script src="config.js"></script>
+  <script>
+    const $ = id => document.getElementById(id);
+        const STAFF_ROLES = ["admin","principal","vice_principal","registrar","accountant","teacher","librarian","nurse","staff"];
+    let me = null, accounts = [], staff = [], depts = [], payroll = [];
+    let editingId = null, canEdit = false, canPay = false, showSalary = false;
+
+    async function start() {
+      loadSchoolName();
+      me = await requireRole(["admin", "principal", "vice_principal", "accountant"]);
+      if (!me) return;
+      canEdit = me.role === "admin";
+      canPay = me.role === "admin" || me.role === "accountant";
+      showSalary = canPay || me.role === "principal";
+      if (canEdit) $("staffForm").style.display = "block";
+      if (canPay) $("payrollCard").style.display = "block";
+      if (!showSalary) document.querySelectorAll(".sal").forEach(e => e.style.display = "none");
+      $("pMonth").value = new Date().toISOString().slice(0, 7);
+      await loadAll();
+      if (canPay) loadPayroll();
+    }
+
+    async function loadAll() {
+      const [a, s, d] = await Promise.all([
+        db.from("profiles").select("id, full_name, email, role").in("role", STAFF_ROLES).order("full_name"),
+        db.from("staff").select("id, profile_id, staff_number, department_id, position, qualification, hire_date, base_salary, status").order("staff_number"),
+        db.from("departments").select("id, name").order("name")
+      ]);
+      if (s.error) { showMsg("Could not load staff: " + s.error.message, false); return; }
+      accounts = a.data || []; staff = s.data || []; depts = d.data || [];
+      $("tDept").innerHTML = '<option value="">—</option>' + depts.map(x => `<option value="${x.id}">${esc(x.name)}</option>`).join("");
+      if (canEdit) resetForm();
+      draw();
+    }
+
+    function person(pid) { return accounts.find(a => a.id === pid) || {}; }
+    function deptName(id) { return (depts.find(d => d.id === id) || {}).name || "—"; }
+
+    function fillAccounts(selected = "") {
+      const used = staff.filter(s => s.id !== editingId).map(s => s.profile_id);
+      $("tAccount").innerHTML = '<option value="">— Choose —</option>' +
+        accounts.filter(a => !used.includes(a.id))
+          .map(a => `<option value="${a.id}" ${a.id === selected ? "selected" : ""}>${esc(a.full_name)} (${a.role.replace("_", " ")})</option>`).join("");
+    }
+
+    function draw() {
+      const q = val("search").toLowerCase();
+      const list = staff.filter(s => ((person(s.profile_id).full_name || "") + " " + s.staff_number).toLowerCase().includes(q));
+      $("rows").innerHTML = list.map(s => {
+        const p = person(s.profile_id);
+        return `<tr>
+          <td>${esc(s.staff_number)}</td>
+          <td><b>${esc(p.full_name || "?")}</b><div class="sub">${esc(s.qualification || "")}</div></td>
+          <td>${esc((p.role || "").replace("_", " "))}</td>
+          <td>${esc(s.position || "—")}</td>
+          <td>${esc(deptName(s.department_id))}</td>
+          <td class="sal" ${showSalary ? "" : 'style="display:none"'}>${formatMoney(s.base_salary)}</td>
+          <td><span class="pill ${s.status === "active" ? "approved" : "pending"}">${esc(s.status.replace("_", " "))}</span></td>
+          <td>${canEdit ? `<button class="small" onclick="editStaff(${s.id})">Edit</button>` : ""}</td>
+        </tr>`;
+      }).join("") || '<tr><td colspan="8">No staff records yet.</td></tr>';
+    }
+
+    function resetForm() {
+      editingId = null;
+      ["tPosition", "tQual", "tHired", "tSalary"].forEach(id => $(id).value = "");
+      $("tDept").value = ""; $("tStatus").value = "active";
+      $("tNumber").value = "ST" + String(staff.length + 1).padStart(3, "0");
+      $("formTitle").textContent = "Add a staff record";
+      $("saveBtn").textContent = "Add staff";
+      $("cancelBtn").style.display = "none";
+      fillAccounts();
+    }
+
+    function editStaff(id) {
+      const s = staff.find(x => x.id === id);
+      editingId = id;
+      fillAccounts(s.profile_id);
+      $("tNumber").value = s.staff_number;      $("tDept").value = s.department_id || "";
+      $("tPosition").value = s.position || "";  $("tQual").value = s.qualification || "";
+      $("tHired").value = s.hire_date || "";    $("tSalary").value = s.base_salary ?? "";
+      $("tStatus").value = s.status;
+      $("formTitle").textContent = "Edit staff: " + (person(s.profile_id).full_name || "");
+      $("saveBtn").textContent = "Save changes";
+      $("cancelBtn").style.display = "";
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+
+    async function saveStaff() {
+      const d = {
+        profile_id: $("tAccount").value || null, staff_number: val("tNumber"),
+        department_id: Number($("tDept").value) || null, position: val("tPosition") || null,
+        qualification: val("tQual") || null, hire_date: val("tHired") || null,
+        base_salary: Number(val("tSalary")) || 0, status: $("tStatus").value
+      };
+      if (!d.profile_id || !d.staff_number) { showMsg("Choose the staff member and enter a staff number.", false); return; }
+      const { error } = editingId
+        ? await db.from("staff").update(d).eq("id", editingId)
+        : await db.from("staff").insert(d);
+      if (error) { showMsg(error.code === "23505" ? "That staff number or person already has a record." : "Could not save: " + error.message, false); return; }
+      showMsg(editingId ? "Staff updated ✔" : "Staff added ✔", true);
+      await loadAll();
+    }
+
+    // ----- Payroll -----
+    function monthStart() { return $("pMonth").value + "-01"; }
+
+    async function loadPayroll() {
+      const { data, error } = await db.from("payroll")
+        .select("id, staff_id, gross, deductions, net, status, paid_on").eq("pay_month", monthStart());
+      if (error) { showMsg("Could not load payroll: " + error.message, false, "pMsg"); return; }
+      payroll = data || [];
+      const sum = k => payroll.reduce((t, p) => t + Number(p[k] || 0), 0);
+      const paid = payroll.filter(p => p.status === "paid").length;
+      $("payTotals").textContent = payroll.length
+        ? `${payroll.length} staff · Gross ${formatMoney(sum("gross"))} · Deductions ${formatMoney(sum("deductions"))} · Net ${formatMoney(sum("net"))} · Paid ${paid} of ${payroll.length}`
+        : "No payroll prepared for this month yet.";
+      $("payRows").innerHTML = payroll.map(p => {
+        const s = staff.find(x => x.id === p.staff_id) || {};
+        return `<tr>
+          <td><b>${esc(person(s.profile_id).full_name || "?")}</b><div class="sub">${esc(s.staff_number || "")}</div></td>
+          <td>${formatMoney(p.gross)}</td>
+          <td><input class="score" type="number" min="0" step="0.01" value="${p.deductions}" id="ded-${p.id}" ${p.status === "paid" ? "disabled" : ""}></td>
+          <td><b>${formatMoney(p.net)}</b></td>
+          <td><span class="pill ${p.status === "paid" ? "approved" : "pending"}">${p.status}</span>${p.paid_on ? `<div class="sub">${p.paid_on}</div>` : ""}</td>
+          <td class="actions">
+            ${p.status === "paid" ? "" : `<button class="small" onclick="saveDeduction(${p.id})">Save</button>
+            <button class="small" onclick="markPaid(${p.id})">Mark paid</button>`}
+            <button class="small" onclick="payslip(${p.id})">Payslip</button>
+          </td>
+        </tr>`;
+      }).join("");
+    }
+
+    async function prepare() {
+      const active = staff.filter(s => s.status === "active" && Number(s.base_salary) > 0);
+      if (!active.length) { showMsg("No active staff with a salary. Add salaries in the staff records first.", false, "pMsg"); return; }
+      const rows = active.map(s => ({ staff_id: s.id, pay_month: monthStart(), gross: s.base_salary, deductions: 0 }));
+      const { data, error } = await db.from("payroll")
+        .upsert(rows, { onConflict: "staff_id,pay_month", ignoreDuplicates: true }).select("id");
+      if (error) { showMsg("Could not prepare payroll: " + error.message, false, "pMsg"); return; }
+      showMsg(`${(data || []).length} new payroll line(s) added ✔`, true, "pMsg");
+      loadPayroll();
+    }
+
+    async function saveDeduction(id) {
+      const v = Number($("ded-" + id).value);
+      if (isNaN(v) || v < 0) { showMsg("Deductions must be 0 or more.", false, "pMsg"); return; }
+      const { error } = await db.from("payroll").update({ deductions: v }).eq("id", id);
+      if (error) { showMsg("Could not save: " + error.message, false, "pMsg"); return; }
+      showMsg("Deductions saved ✔", true, "pMsg");
+      loadPayroll();
+    }
+
+    async function markPaid(id) {
+      if (!confirm("Mark this salary as paid?")) return;
+      const { error } = await db.from("payroll")
+        .update({ status: "paid", paid_on: new Date().toISOString().slice(0, 10) }).eq("id", id);
+      if (error) { showMsg("Could not update: " + error.message, false, "pMsg"); return; }
+      showMsg("Marked as paid ✔", true, "pMsg");
+      loadPayroll();
+    }
+
+    function payslip(id) {
+      const p = payroll.find(x => x.id === id);
+      const s = staff.find(x => x.id === p.staff_id) || {};
+      const who = person(s.profile_id);
+      const sc = SCHOOL || {};
+      const monthName = new Date(monthStart() + "T00:00:00").toLocaleDateString(undefined, { month: "long", year: "numeric" });
+      const w = window.open("", "_blank", "width=460,height=640");
+      w.document.write(`<html><head><title>Payslip</title><style>
+        * { -webkit-print-color-adjust:exact; print-color-adjust:exact; }
+        body { font-family:"Segoe UI", Arial, sans-serif; padding:20px; }
+        .r { max-width:380px; margin:auto; border:2px solid #1e3a8a; border-radius:10px; overflow:hidden; }
+        .top { background:#1e3a8a; color:#fff; text-align:center; padding:14px; }
+        .top h2 { margin:0; font-size:18px; text-transform:uppercase; }
+        .band { background:#c9a227; color:#1e3a8a; text-align:center; font-weight:800; letter-spacing:3px; padding:6px; font-size:13px; }
+        .b { padding:14px 18px; }
+        .row { display:flex; justify-content:space-between; padding:6px 0; border-bottom:1px dashed #d1d5db; font-size:13px; }
+        .net { margin-top:12px; background:#eef2ff; border-radius:8px; text-align:center; padding:10px; font-size:22px; font-weight:800; color:#1e3a8a; }
+        .sig { display:flex; gap:20px; margin-top:30px; } .sig div { flex:1; border-top:1px solid #111; text-align:center; font-size:11px; padding-top:4px; }
+        .btns { text-align:center; margin:16px; } .btns button { padding:10px 20px; font-size:15px; cursor:pointer; }
+        @media print { .btns { display:none; } }
+      </style></head><body>
+      <div class="r">
+        <div class="top"><h2>${esc(sc.school_name || "SchoolPlus")}</h2><div style="font-size:12px">${esc(sc.address || "")}</div></div>
+        <div class="band">PAYSLIP · ${esc(monthName)}</div>
+        <div class="b">
+          <div class="row"><span>Name</span><b>${esc(who.full_name || "")}</b></div>
+          <div class="row"><span>Staff No.</span><b>${esc(s.staff_number || "")}</b></div>
+          <div class="row"><span>Position</span><b>${esc(s.position || "")}</b></div>
+          <div class="row"><span>Gross pay</span><b>${formatMoney(p.gross)}</b></div>
+          <div class="row"><span>Deductions</span><b>${formatMoney(p.deductions)}</b></div>
+          <div class="net">Net pay: ${formatMoney(p.net)}</div>
+          <div class="row"><span>Status</span><b>${p.status}${p.paid_on ? " · " + p.paid_on : ""}</b></div>
+          <div class="sig"><div>Accountant</div><div>Staff signature</div></div>
+        </div>
+      </div>
+      <div class="btns"><button onclick="window.print()">🖨️ Print / Save as PDF</button> <button onclick="window.close()">Close</button></div>
+      </body></html>`);
+      w.document.close();
+    }
+
+    $("saveBtn").addEventListener("click", saveStaff);
+    $("cancelBtn").addEventListener("click", resetForm);
+    $("search").addEventListener("input", draw);
+    $("pMonth").addEventListener("change", loadPayroll);
+    $("genBtn").addEventListener("click", prepare);
+    start();
+  </script>
+</body>
+</html>

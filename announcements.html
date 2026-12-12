@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SchoolPlus · Announcements</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>📢 Announcements · <span class="school-name">SchoolPlus</span></h1>
+    <button onclick="location.href='dashboard.html'">← Dashboard</button>
+  </header>
+
+  <main>
+    <div class="card" id="postCard" style="display:none">
+      <h3>Post an announcement</h3>
+      <div class="form-row">
+        <div><label for="aTitle">Title *</label><input id="aTitle" placeholder="e.g. PTA meeting on Friday"></div>
+        <div><label for="aAudience">Send to</label>
+          <select id="aAudience">
+            <option value="all">Everyone</option>
+            <option value="parents">Parents</option>
+            <option value="students">Students</option>
+            <option value="staff">All staff</option>
+            <option value="teachers">Teachers only</option>
+          </select></div>
+      </div>
+      <label for="aBody">Message *</label>
+      <textarea id="aBody" rows="4" placeholder="Write the announcement here…"></textarea>
+      <button id="postBtn">Post announcement</button>
+    </div>
+
+    <p id="msg" class="error"></p>
+    <div id="list"><p>Loading…</p></div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+  <script src="config.js"></script>
+  <script>
+    const $ = id => document.getElementById(id);
+    const AUDIENCE = { all: "Everyone", parents: "Parents", students: "Students", staff: "All staff", teachers: "Teachers" };
+    let me = null, canPost = false;
+
+    async function start() {
+      loadSchoolName();
+      me = await requireRole(["admin","principal","vice_principal","registrar","accountant",
+                              "teacher","librarian","nurse","student","parent"]);
+      if (!me) return;
+      canPost = ["admin", "principal", "vice_principal", "registrar"].includes(me.role);
+      if (canPost) $("postCard").style.display = "block";
+      load();
+    }
+
+    async function load() {
+      const { data, error } = await db.from("announcements")
+        .select("id, title, body, audience, created_at").order("created_at", { ascending: false }).limit(50);
+      if (error) { showMsg("Could not load announcements: " + error.message, false); return; }
+      $("list").innerHTML = data.map(a => `
+        <div class="child-card">
+          <h3>${esc(a.title)}</h3>
+          <div class="sub">
+            ${new Date(a.created_at).toLocaleString()} ·
+            <span class="pill aud">${AUDIENCE[a.audience] || esc(a.audience)}</span>
+          </div>
+          <div class="ann-body">${esc(a.body)}</div>
+          ${me.role === "admin" ? `<div class="actions" style="margin-top:10px">
+            <button class="small danger" onclick="removeAnn(${a.id})">Delete</button></div>` : ""}
+        </div>`).join("") || '<div class="notice">No announcements yet.</div>';
+    }
+
+    async function post() {
+      const title = val("aTitle"), body = $("aBody").value.trim();
+      if (!title || !body) { showMsg("Please write a title and a message.", false); return; }
+
+      $("postBtn").disabled = true;
+      const { error } = await db.from("announcements").insert({
+        title: title, body: body, audience: $("aAudience").value, posted_by: me.id
+      });
+      $("postBtn").disabled = false;
+      if (error) { showMsg("Could not post: " + error.message, false); return; }
+
+      showMsg("Announcement posted ✔", true);
+      $("aTitle").value = ""; $("aBody").value = "";
+      load();
+    }
+
+    async function removeAnn(id) {
+      if (!confirm("Delete this announcement?")) return;
+      const { error } = await db.from("announcements").delete().eq("id", id);
+      if (error) { showMsg("Could not delete: " + error.message, false); return; }
+      showMsg("Announcement deleted ✔", true);
+      load();
+    }
+
+    $("postBtn").addEventListener("click", post);
+    start();
+  </script>
+</body>
+</html>

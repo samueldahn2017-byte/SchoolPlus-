@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SchoolPlus · Users</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>👥 Users · <span class="school-name">SchoolPlus</span></h1>
+    <button onclick="location.href='dashboard.html'">← Dashboard</button>
+  </header>
+
+  <main>
+    <div class="notice">
+      <b>To add a new person:</b> in Supabase go to Authentication → Users → Add user.
+      They will appear here as <b>pending</b>. Choose their role, then click Save.
+    </div>
+    <input id="search" placeholder="Search by name or email…" style="margin-top:20px">
+    <p id="msg" class="error"></p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Name</th><th>Email</th><th>Phone</th><th>Role</th><th>Active</th><th></th></tr></thead>
+        <tbody id="rows"><tr><td colspan="6">Loading…</td></tr></tbody>
+      </table>
+    </div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+  <script src="config.js"></script>
+  <script>
+        const ROLES = ["pending","admin","principal","vice_principal","registrar","accountant",
+                   "teacher","librarian","nurse","staff","student","parent"];
+    let users = [];
+    let myId = null;
+
+    // Only the admin may open this page
+    async function start() {
+      loadSchoolName();
+      const { data: { session } } = await db.auth.getSession();
+      if (!session) { location.href = "index.html"; return; }
+      myId = session.user.id;
+      const { data: me } = await db.from("profiles").select("role").eq("id", myId).single();
+      if (!me || me.role !== "admin") { location.href = "dashboard.html"; return; }
+      loadUsers();
+    }
+
+    async function loadUsers() {
+      const { data, error } = await db.from("profiles")
+        .select("id, full_name, email, phone, role, is_active")
+        .order("role").order("full_name");
+      if (error) { showMsg("Could not load users: " + error.message, false); return; }
+      users = data;
+      draw();
+    }
+
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, c =>
+        ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
+    }
+
+    function draw() {
+      const q = document.getElementById("search").value.toLowerCase();
+      const list = users.filter(u => (u.full_name + " " + (u.email || "")).toLowerCase().includes(q));
+      document.getElementById("rows").innerHTML = list.map(u => `
+        <tr class="${u.role === "pending" ? "pending" : ""}">
+          <td><input id="name-${u.id}" value="${esc(u.full_name)}"></td>
+          <td>${esc(u.email)}</td>
+          <td><input id="phone-${u.id}" value="${esc(u.phone)}" placeholder="Phone"></td>
+          <td><select id="role-${u.id}">
+            ${ROLES.map(r => `<option value="${r}" ${r === u.role ? "selected" : ""}>${r.replace("_", " ")}</option>`).join("")}
+          </select></td>
+          <td><input type="checkbox" id="active-${u.id}" ${u.is_active ? "checked" : ""}></td>
+          <td><button class="small" onclick="save('${u.id}')">Save</button></td>
+        </tr>`).join("") || '<tr><td colspan="6">No users found.</td></tr>';
+    }
+
+    async function save(id) {
+      const role = document.getElementById("role-" + id).value;
+      const active = document.getElementById("active-" + id).checked;
+      if (id === myId && (role !== "admin" || !active)) {
+        showMsg("You can't remove your own admin access.", false); return;
+      }
+      const { error } = await db.from("profiles").update({
+        full_name: document.getElementById("name-" + id).value.trim(),
+        phone: document.getElementById("phone-" + id).value.trim(),
+        role: role,
+        is_active: active
+      }).eq("id", id);
+      if (error) { showMsg("Could not save: " + error.message, false); return; }
+      showMsg("Saved ✔", true);
+      loadUsers();
+    }
+
+    function showMsg(text, ok) {
+      const m = document.getElementById("msg");
+      m.textContent = text;
+      m.className = ok ? "success" : "error";
+    }
+
+    document.getElementById("search").addEventListener("input", draw);
+    start();
+  </script>
+</body>
+</html>

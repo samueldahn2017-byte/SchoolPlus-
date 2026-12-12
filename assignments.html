@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SchoolPlus · Assignments</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>📬 Assignments · <span class="school-name">SchoolPlus</span></h1>
+    <button onclick="location.href='dashboard.html'">← Dashboard</button>
+  </header>
+
+  <main>
+    <div class="card">
+      <div class="form-row">
+        <div><label for="cs">Class and subject</label><select id="cs"></select></div>
+      </div>
+    </div>
+    <p id="msg" class="error"></p>
+
+    <div class="card" id="newCard" style="display:none">
+      <h3>Post a new assignment</h3>
+      <div class="form-row">
+        <div><label for="aTitle">Title *</label><input id="aTitle" placeholder="e.g. Chapter 3 exercises"></div>
+        <div><label for="aDue">Due date and time</label><input id="aDue" type="datetime-local"></div>
+        <div><label for="aMax">Maximum score</label><input id="aMax" type="number" min="1" value="100"></div>
+        <div><label for="aFile">Attach a file (optional, max 10 MB)</label><input id="aFile" type="file"></div>
+      </div>
+      <label for="aText">Instructions</label>
+      <textarea id="aText" rows="3" placeholder="What should the students do?"></textarea>
+      <button id="postBtn">Post assignment</button>
+    </div>
+
+    <div class="table-wrap" id="listWrap" style="display:none;margin-top:16px">
+      <table>
+        <thead><tr><th>Assignment</th><th>Due</th><th>Max</th><th>Submitted</th><th></th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+
+    <div class="card" id="subCard" style="display:none">
+      <h3 id="subTitle">Submissions</h3>
+      <p id="sMsg" class="error"></p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Student</th><th>Status</th><th>Work</th><th>Score</th><th>Feedback</th><th></th></tr></thead>
+          <tbody id="subRows"></tbody>
+        </table>
+      </div>
+    </div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+  <script src="config.js"></script>
+  <script>
+    const $ = id => document.getElementById(id);
+    const BUCKET = "school-files";
+    const MAX_FILE = 10 * 1024 * 1024;
+    let me = null, links = [], assigns = [], counts = {}, classSize = 0, currentA = null, roster = [], subs = [];
+
+    const fmt = t => t ? new Date(t).toLocaleString() : "—";
+    const safe = n => n.replace(/[^\w.\-]+/g, "_");
+    const curLink = () => links.find(l => l.id === Number($("cs").value));
+
+    async function start() {
+      loadSchoolName();
+      me = await requireRole(["teacher", "admin"]);
+      if (!me) return;
+
+      const [cs, cl, sb] = await Promise.all([
+        db.from("class_subjects").select("id, class_id, subject_id, teacher_id"),
+        db.from("classes").select("id, name, grade_level"),
+        db.from("subjects").select("id, name")
+      ]);
+      const classes = cl.data || [], subjects = sb.data || [];
+      links = (cs.data || []).filter(x => me.role === "admin" || x.teacher_id === me.id).map(x => {
+        const c = classes.find(k => k.id === x.class_id) || {};
+        return { ...x, className: c.name || "?", grade: c.grade_level ?? 99,
+                 subj: (subjects.find(s => s.id === x.subject_id) || {}).name || "?" };
+      }).sort((a, b) => a.grade - b.grade || a.className.localeCompare(b.className) || a.subj.localeCompare(b.subj));
+
+      if (!links.length) {
+        showMsg("You have no subjects assigned yet. Ask the admin to assign you on the Classes page.", false);
+        return;
+      }
+      $("cs").innerHTML = links.map(l => `<option value="${l.id}">${esc(l.className)} · ${esc(l.subj)}</option>`).join("");
+      $("newCard").style.display = "block";
+      loadList();
+    }
+
+    async function loadList() {
+      $("subCard").style.display = "none";
+      currentA = null;
+      const l = curLink();
+      if (!l) return;
+
+      const { data, error } = await db.from("assignments")
+        .select("id, title, due_at, max_score, file_path, file_name, created_at")
+        .eq("class_subject_id", l.id).order("created_at", { ascending: false });
+      if (error) { showMsg("Could not load assignments: " + error.message, false); return; }
+      assigns = data || [];
+
+      const { count } = await db.from("students").select("id", { count: "exact", head: true })
+        .eq("class_id", l.class_id).eq("status", "active");
+      classSize = count || 0;
+
+      counts = {};
+      if (assigns.length) {
+        const { data: s } = await db.from("submissions").select("assignment_id, submitted_at")
+          .in("assignment_id", assigns.map(a => a.id));
+        (s || []).filter(x => x.submitted_at).forEach(x => counts[x.assignment_id] = (counts[x.assignment_id] || 0) + 1);
+      }
+
+      $("listWrap").style.display = "block";
+      $("rows").innerHTML = assigns.map(a => `
+        <tr>
+          <td><b>${esc(a.title)}</b>${a.file_name ? `<div class="sub">📎 ${esc(a.file_name)}</div>` : ""}</td>
+          <td>${fmt(a.due_at)}</td>
+          <td>${a.max_score}</td>
+          <td>${counts[a.id] || 0} of ${classSize}</td>
+          <td class="actions">
+            <button class="small" onclick="openSubs(${a.id})">Submissions</button>
+            <button class="small danger" onclick="removeAssignment(${a.id})">Delete</button>
+          </td>
+        </tr>`).join("") || '<tr><td colspan="5">No assignments yet for this class and subject.</td></tr>';
+    }
+
+    async function postAssignment() {
+      const l = curLink();
+      const title = val("aTitle"), file = $("aFile").files[0];
+      if (!title) { showMsg("Please enter a title.", false); return; }
+      if (file && file.size > MAX_FILE) { showMsg("The file is bigger than 10 MB.", false); return; }
+
+      $("postBtn").disabled = true;
+      const { data: a, error } = await db.from("assignments").insert({
+        class_subject_id: l.id, title: title, instructions: $("aText").value.trim() || null,
+        due_at: $("aDue").value ? new Date($("aDue").value).toISOString() : null,
+        max_score: Number($("aMax").value) || 100, created_by: me.id
+      }).select().single();
+      if (error) { $("postBtn").disabled = false; showMsg("Could not post: " + error.message, false); return; }
+
+      if (file) {
+        const path = `att/${a.id}/${Date.now()}-${safe(file.name)}`;
+        const up = await db.storage.from(BUCKET).upload(path, file);
+        if (up.error) {
+          showMsg("Assignment posted, but the file could not be uploaded: " + up.error.message, false);
+        } else {
+          await db.from("assignments").update({ file_path: path, file_name: file.name }).eq("id", a.id);
+        }
+      }
+      $("postBtn").disabled = false;
+      showMsg("Assignment posted ✔", true);
+      ["aTitle", "aDue", "aText"].forEach(id => $(id).value = ""); $("aFile").value = ""; $("aMax").value = 100;
+      loadList();
+    }
+
+    async function openSubs(id) {
+      currentA = assigns.find(a => a.id === id);
+      const l = curLink();
+      const [st, sb] = await Promise.all([
+        db.from("students").select("id, first_name, last_name, student_number")
+          .eq("class_id", l.class_id).eq("status", "active").order("last_name").order("first_name"),
+        db.from("submissions").select("*").eq("assignment_id", id)
+      ]);
+      roster = st.data || []; subs = sb.data || [];
+      $("subTitle").textContent = "Submissions: " + currentA.title + " (out of " + currentA.max_score + ")";
+      $("subCard").style.display = "block";
+      showMsg("", true, "sMsg");
+      drawSubs();
+      $("subCard").scrollIntoView({ behavior: "smooth" });
+    }
+
+    function drawSubs() {
+      const due = currentA.due_at ? new Date(currentA.due_at) : null;
+      $("subRows").innerHTML = roster.map(s => {
+        const sub = subs.find(x => x.student_id === s.id);
+        let status;
+        if (sub && sub.submitted_at) {
+          status = due && new Date(sub.submitted_at) > due
+            ? '<span class="pill pending">Late</span>' : '<span class="pill approved">Submitted</span>';
+          status += `<div class="sub">${fmt(sub.submitted_at)}</div>`;
+        } else if (sub && sub.score !== null) {
+          status = "Graded (no upload)";
+        } else {
+          status = due && due < new Date() ? '<span class="owing">Missing</span>' : "Not yet";
+        }
+        const work = sub
+          ? (sub.file_path ? `<button class="small" onclick="openFile(${sub.id})">📎 ${esc(sub.file_name || "File")}</button>` : "") +
+            (sub.answer_text ? `<details><summary>Typed answer</summary><div class="ann-body">${esc(sub.answer_text)}</div></details>` : "")
+          : "";
+        return `<tr>
+          <td><b>${esc(s.first_name + " " + s.last_name)}</b><div class="sub">${esc(s.student_number)}</div></td>
+          <td>${status}</td>
+          <td>${work}</td>
+          <td><input class="score" id="sc-${s.id}" type="number" min="0" max="${currentA.max_score}" step="0.5"
+               value="${sub && sub.score !== null ? sub.score : ""}"></td>
+          <td><input id="fb-${s.id}" value="${esc((sub && sub.feedback) || "")}" placeholder="Feedback"></td>
+          <td><button class="small" onclick="saveGrade(${s.id})">Save</button></td>
+        </tr>`;
+      }).join("") || '<tr><td colspan="6">No active students in this class.</td></tr>';
+    }
+
+    async function saveGrade(studentId) {
+      const raw = $("sc-" + studentId).value;
+      if (raw === "") { showMsg("Enter a score first.", false, "sMsg"); return; }
+      const n = Number(raw);
+      if (isNaN(n) || n < 0 || n > Number(currentA.max_score)) {
+        showMsg("The score must be between 0 and " + currentA.max_score + ".", false, "sMsg"); return;
+      }
+      const { error } = await db.from("submissions").upsert({
+        assignment_id: currentA.id, student_id: studentId, score: n,
+        feedback: $("fb-" + studentId).value.trim() || null,
+        graded_by: me.id, graded_at: new Date().toISOString()
+      }, { onConflict: "assignment_id,student_id" });
+      if (error) { showMsg("Could not save: " + error.message, false, "sMsg"); return; }
+      showMsg("Grade saved ✔", true, "sMsg");
+      const { data } = await db.from("submissions").select("*").eq("assignment_id", currentA.id);
+      subs = data || [];
+      drawSubs();
+    }
+
+    async function openFile(subId) {
+      const s = subs.find(x => x.id === subId);
+      if (!s || !s.file_path) return;
+      const { data, error } = await db.storage.from(BUCKET).createSignedUrl(s.file_path, 120);
+      if (error) { showMsg("Could not open the file: " + error.message, false, "sMsg"); return; }
+      const a = document.createElement("a");
+      a.href = data.signedUrl; a.target = "_blank"; a.rel = "noopener";
+      a.click();
+    }
+
+    async function removeAssignment(id) {
+      if (!confirm("Delete this assignment? All submissions and files for it will also be deleted.")) return;
+      const a = assigns.find(x => x.id === id);
+      const { data: sb } = await db.from("submissions").select("file_path").eq("assignment_id", id);
+      const paths = (sb || []).map(x => x.file_path).filter(Boolean);
+      if (a && a.file_path) paths.push(a.file_path);
+      if (paths.length) await db.storage.from(BUCKET).remove(paths);
+
+      const { error } = await db.from("assignments").delete().eq("id", id);
+      if (error) { showMsg("Could not delete: " + error.message, false); return; }
+      showMsg("Assignment deleted ✔", true);
+      loadList();
+    }
+
+    $("cs").addEventListener("change", loadList);
+    $("postBtn").addEventListener("click", postAssignment);
+    start();
+  </script>
+</body>
+</html>

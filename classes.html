@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SchoolPlus · Classes</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>🏫 Classes · <span class="school-name">SchoolPlus</span></h1>
+    <button onclick="location.href='dashboard.html'">← Dashboard</button>
+  </header>
+
+  <main>
+    <p>Academic year: <b id="year">…</b></p>
+
+    <div class="card">
+      <h3>Add a class</h3>
+      <div class="form-row">
+        <div><label for="grade">Grade</label>
+                   <select id="grade"></select></div>
+        <div><label for="section">Section</label><input id="section" placeholder="e.g. A"></div>
+        <div><label for="teacher">Class teacher</label><select id="teacher"></select></div>
+        <div><label for="room">Room</label><input id="room" placeholder="e.g. Room 4"></div>
+        <div><label for="capacity">Capacity</label><input id="capacity" type="number" value="45"></div>
+        <div><button id="addBtn">Add class</button></div>
+      </div>
+    </div>
+
+    <p id="msg" class="error"></p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Class</th><th>Class teacher</th><th>Room</th><th>Capacity</th><th></th></tr></thead>
+        <tbody id="rows"><tr><td colspan="5">Loading…</td></tr></tbody>
+      </table>
+    </div>
+
+    <!-- Subjects for one class (opens when you click "Subjects") -->
+    <div class="card" id="panel" style="display:none">
+      <h3 id="panelTitle">Subjects</h3>
+      <div class="form-row">
+        <div><label for="csSubject">Subject</label><select id="csSubject"></select></div>
+        <div><label for="csTeacher">Subject teacher</label><select id="csTeacher"></select></div>
+        <div><button id="csAddBtn">Assign subject</button></div>
+      </div>
+      <p id="panelMsg" class="error"></p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Subject</th><th>Teacher</th><th></th></tr></thead>
+          <tbody id="csRows"></tbody>
+        </table>
+      </div>
+    </div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+  <script src="config.js"></script>
+  <script>
+    let teachers = [], subjects = [], classes = [];
+    let yearId = null, currentClass = null;
+
+    async function start() {
+      loadSchoolName();
+      if (!await requireRole(["admin"])) return;
+      document.getElementById("grade").innerHTML = gradeOptions();
+      const [y, t, s] = await Promise.all([
+        db.from("academic_years").select("id, name").eq("is_current", true).limit(1),
+        db.from("profiles").select("id, full_name").eq("role", "teacher").eq("is_active", true).order("full_name"),
+        db.from("subjects").select("id, name").order("name")
+      ]);
+      if (!y.data || !y.data.length) { showMsg("No current academic year found.", false); return; }
+      yearId = y.data[0].id;
+      document.getElementById("year").textContent = y.data[0].name;
+      teachers = t.data || [];
+      subjects = s.data || [];
+
+      const teacherOptions = '<option value="">— Choose teacher —</option>' +
+        teachers.map(x => `<option value="${x.id}">${esc(x.full_name)}</option>`).join("");
+      document.getElementById("teacher").innerHTML = teacherOptions;
+      document.getElementById("csTeacher").innerHTML = teacherOptions;
+      document.getElementById("csSubject").innerHTML = '<option value="">— Choose subject —</option>' +
+        subjects.map(x => `<option value="${x.id}">${esc(x.name)}</option>`).join("");
+
+      loadClasses();
+    }
+
+    function teacherName(id) { return (teachers.find(t => t.id === id) || {}).full_name || "—"; }
+    function subjectName(id) { return (subjects.find(s => s.id === id) || {}).name || "—"; }
+
+    async function loadClasses() {
+      const { data, error } = await db.from("classes")
+        .select("id, name, grade_level, section, class_teacher_id, room, capacity")
+        .eq("academic_year_id", yearId).order("grade_level").order("section");
+      if (error) { showMsg("Could not load classes: " + error.message, false); return; }
+      classes = data;
+      document.getElementById("rows").innerHTML = data.map(c => `
+        <tr>
+          <td><b>${esc(c.name)}</b></td>
+          <td>${esc(teacherName(c.class_teacher_id))}</td>
+          <td>${esc(c.room || "—")}</td>
+          <td>${c.capacity ?? "—"}</td>
+          <td class="actions">
+            <button class="small" onclick="openSubjects(${c.id})">Subjects</button>
+            <button class="small danger" onclick="removeClass(${c.id})">Delete</button>
+          </td>
+        </tr>`).join("") || '<tr><td colspan="5">No classes yet. Add your first class above.</td></tr>';
+    }
+
+    async function addClass() {
+      const grade = Number(document.getElementById("grade").value);
+      const section = val("section").toUpperCase();
+      if (!section) { showMsg("Please type a section, e.g. A.", false); return; }
+
+      const { error } = await db.from("classes").insert({
+        academic_year_id: yearId,
+        grade_level: grade,
+        section: section,
+                name: `${gradeLabel(grade)} - ${section}`,
+        class_teacher_id: document.getElementById("teacher").value || null,
+        room: val("room") || null,
+        capacity: Number(val("capacity")) || 45
+      });
+      if (error) { showMsg("Could not add class: " + error.message, false); return; }
+      showMsg("Class added ✔", true);
+      document.getElementById("section").value = "";
+      document.getElementById("room").value = "";
+      loadClasses();
+    }
+
+    async function removeClass(id) {
+      if (!confirm("Delete this class? Its subject assignments will also be removed.")) return;
+      const { error } = await db.from("classes").delete().eq("id", id);
+      if (error) {
+        showMsg(error.code === "23503"
+          ? "Can't delete: students are still in this class. Move them first."
+          : "Could not delete: " + error.message, false);
+        return;
+      }
+      if (currentClass === id) document.getElementById("panel").style.display = "none";
+      showMsg("Class deleted ✔", true);
+      loadClasses();
+    }
+
+    // ----- Subjects for one class -----
+    function openSubjects(id) {
+      currentClass = id;
+      const c = classes.find(x => x.id === id);
+      document.getElementById("panelTitle").textContent = "Subjects for " + c.name;
+      document.getElementById("panel").style.display = "block";
+      showMsg("", true, "panelMsg");
+      loadClassSubjects();
+      document.getElementById("panel").scrollIntoView({ behavior: "smooth" });
+    }
+
+    async function loadClassSubjects() {
+      const { data, error } = await db.from("class_subjects")
+        .select("id, subject_id, teacher_id").eq("class_id", currentClass);
+      if (error) { showMsg("Could not load: " + error.message, false, "panelMsg"); return; }
+      data.sort((a, b) => subjectName(a.subject_id).localeCompare(subjectName(b.subject_id)));
+      document.getElementById("csRows").innerHTML = data.map(cs => `
+        <tr>
+          <td>${esc(subjectName(cs.subject_id))}</td>
+          <td>${esc(teacherName(cs.teacher_id))}</td>
+          <td><button class="small danger" onclick="removeClassSubject(${cs.id})">Remove</button></td>
+        </tr>`).join("") || '<tr><td colspan="3">No subjects assigned yet.</td></tr>';
+    }
+
+    async function addClassSubject() {
+      const subject = document.getElementById("csSubject").value;
+      const teacher = document.getElementById("csTeacher").value;
+      if (!subject) { showMsg("Please choose a subject.", false, "panelMsg"); return; }
+
+      const { error } = await db.from("class_subjects").insert({
+        class_id: currentClass, subject_id: Number(subject), teacher_id: teacher || null
+      });
+      if (error) {
+        showMsg(error.code === "23505"
+          ? "That subject is already assigned to this class."
+          : "Could not assign: " + error.message, false, "panelMsg");
+        return;
+      }
+      showMsg("Subject assigned ✔", true, "panelMsg");
+      loadClassSubjects();
+    }
+
+    async function removeClassSubject(id) {
+      if (!confirm("Remove this subject from the class? Any grades already entered for it will also be deleted.")) return;
+      const { error } = await db.from("class_subjects").delete().eq("id", id);
+      if (error) { showMsg("Could not remove: " + error.message, false, "panelMsg"); return; }
+      showMsg("Subject removed ✔", true, "panelMsg");
+      loadClassSubjects();
+    }
+
+    document.getElementById("addBtn").addEventListener("click", addClass);
+    document.getElementById("csAddBtn").addEventListener("click", addClassSubject);
+    start();
+  </script>
+</body>
+</html>

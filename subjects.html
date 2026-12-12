@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SchoolPlus · Subjects</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>📚 Subjects · <span class="school-name">SchoolPlus</span></h1>
+    <button onclick="location.href='dashboard.html'">← Dashboard</button>
+  </header>
+
+  <main>
+    <div class="card">
+      <h3>Add a subject</h3>
+      <div class="form-row">
+        <div><label for="name">Subject name</label><input id="name" placeholder="e.g. Biology"></div>
+        <div><label for="code">Code</label><input id="code" placeholder="e.g. BIO"></div>
+        <div><label for="dept">Department</label><select id="dept"></select></div>
+        <div><button id="addBtn">Add subject</button></div>
+      </div>
+    </div>
+
+    <p id="msg" class="error"></p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Subject</th><th>Code</th><th>Department</th><th></th></tr></thead>
+        <tbody id="rows"><tr><td colspan="4">Loading…</td></tr></tbody>
+      </table>
+    </div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+  <script src="config.js"></script>
+  <script>
+    let depts = [];
+
+    async function start() {
+      loadSchoolName();
+      if (!await requireRole(["admin"])) return;
+
+      const { data } = await db.from("departments").select("id, name").order("name");
+      depts = data || [];
+      document.getElementById("dept").innerHTML = '<option value="">— None —</option>' +
+        depts.map(d => `<option value="${d.id}">${esc(d.name)}</option>`).join("");
+      loadSubjects();
+    }
+
+    function deptName(id) { return (depts.find(d => d.id === id) || {}).name || "—"; }
+
+    async function loadSubjects() {
+      const { data, error } = await db.from("subjects")
+        .select("id, name, code, department_id").order("name");
+      if (error) { showMsg("Could not load subjects: " + error.message, false); return; }
+      document.getElementById("rows").innerHTML = data.map(s => `
+        <tr>
+          <td>${esc(s.name)}</td>
+          <td>${esc(s.code)}</td>
+          <td>${esc(deptName(s.department_id))}</td>
+          <td><button class="small danger" onclick="removeSubject(${s.id})">Delete</button></td>
+        </tr>`).join("") || '<tr><td colspan="4">No subjects yet.</td></tr>';
+    }
+
+    async function addSubject() {
+      const name = val("name");
+      const code = val("code").toUpperCase();
+      const dept = document.getElementById("dept").value;
+      if (!name) { showMsg("Please type a subject name.", false); return; }
+
+      const { error } = await db.from("subjects").insert({
+        name: name, code: code || null, department_id: dept ? Number(dept) : null
+      });
+      if (error) {
+        showMsg(error.code === "23505" ? "That subject code already exists." : "Could not add: " + error.message, false);
+        return;
+      }
+      showMsg("Subject added ✔", true);
+      document.getElementById("name").value = "";
+      document.getElementById("code").value = "";
+      loadSubjects();
+    }
+
+    async function removeSubject(id) {
+      if (!confirm("Delete this subject?")) return;
+      const { error } = await db.from("subjects").delete().eq("id", id);
+      if (error) {
+        showMsg(error.code === "23503"
+          ? "Can't delete: this subject is assigned to a class. Remove it from the class first."
+          : "Could not delete: " + error.message, false);
+        return;
+      }
+      showMsg("Subject deleted ✔", true);
+      loadSubjects();
+    }
+
+    document.getElementById("addBtn").addEventListener("click", addSubject);
+    start();
+  </script>
+</body>
+</html>
