@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SchoolPlus · Events</title>
+  <link rel="stylesheet" href="styles.css">
+  <style>
+    .month-title { margin:22px 0 8px; color:var(--blue); font-size:17px; }
+    .event { display:flex; gap:14px; align-items:flex-start; background:var(--card); border-radius:12px; padding:12px 14px;
+      margin-bottom:10px; box-shadow:0 2px 10px rgba(0,0,0,.05); border-left:4px solid var(--gold); }
+    .event .date { min-width:54px; text-align:center; background:var(--blue); color:#fff; border-radius:10px; padding:6px 4px; }
+    .event .date b { display:block; font-size:22px; line-height:1.1; }
+    .event .date span { font-size:11px; text-transform:uppercase; letter-spacing:1px; color:#f6d365; }
+    .event .body { flex:1; min-width:0; }
+    .event .when { font-size:13px; color:var(--muted); margin-top:2px; }
+    .event .desc { margin-top:6px; font-size:14px; white-space:pre-wrap; }
+    .event.past { opacity:.6; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>📅 Events · <span class="school-name">SchoolPlus</span></h1>
+    <button onclick="location.href='dashboard.html'">← Dashboard</button>
+  </header>
+
+  <main>
+    <div class="card" id="addCard" style="display:none">
+      <h3 id="formTitle">Add an event</h3>
+      <div class="form-row">
+        <div><label for="eTitle">Title *</label><input id="eTitle" placeholder="e.g. Mid-term exams"></div>
+        <div><label for="eType">Type</label><select id="eType"></select></div>
+        <div><label for="eStart">Starts *</label><input id="eStart" type="date"></div>
+        <div><label for="eEnd">Ends (if more than one day)</label><input id="eEnd" type="date"></div>
+      </div>
+      <label for="eDesc">Details</label>
+      <textarea id="eDesc" rows="2" placeholder="Time, place, who should attend…"></textarea>
+      <div class="actions">
+        <button id="saveBtn">Save event</button>
+        <button id="cancelBtn" class="danger" style="display:none">Cancel</button>
+      </div>
+    </div>
+
+    <div class="form-row" style="margin-top:20px">
+      <div><label for="fView">Show</label>
+        <select id="fView"><option value="upcoming">Upcoming</option><option value="month">This month</option>
+          <option value="past">Past events</option><option value="all">All events</option></select></div>
+      <div><label for="fType">Type</label><select id="fType"></select></div>
+    </div>
+    <p id="msg" class="error"></p>
+    <div id="list"><p>Loading…</p></div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+  <script src="config.js"></script>
+  <script>
+    const $ = id => document.getElementById(id);
+    const TYPES = { exam: ["Exam", "📝"], holiday: ["Holiday", "🏖️"], meeting: ["Meeting", "👥"],
+                    sports: ["Sports", "⚽"], pta: ["PTA", "🤝"], other: ["Other", "📌"] };
+    let me = null, canEdit = false, events = [], editing = null;
+    const today = () => new Date().toISOString().slice(0, 10);
+    const dt = d => new Date(d + "T12:00:00");
+    const fmt = d => dt(d).toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "long", year: "numeric" });
+
+    async function start() {
+      loadSchoolName();
+      me = await requireRole(["admin", "principal", "vice_principal", "registrar", "accountant", "teacher",
+                              "librarian", "nurse", "staff", "transport", "student", "parent"]);
+      if (!me) return;
+      canEdit = ["admin", "principal", "vice_principal"].includes(me.role);
+      if (canEdit) $("addCard").style.display = "block";
+      const opts = Object.entries(TYPES).map(([k, [l, e]]) => `<option value="${k}">${e} ${l}</option>`).join("");
+      $("eType").innerHTML = opts;
+      $("fType").innerHTML = '<option value="">All types</option>' + opts;
+      $("eStart").value = today();
+      load();
+    }
+
+    async function load() {
+      const { data, error } = await db.from("events").select("*").order("start_date");
+      if (error) { $("list").innerHTML = ""; showMsg("Could not load events: " + error.message, false); return; }
+      events = data || [];
+      draw();
+    }
+
+    function draw() {
+      const t = today(), view = $("fView").value, type = $("fType").value;
+      const monthStart = t.slice(0, 7) + "-01", monthEnd = t.slice(0, 7) + "-31";
+      const endOf = e => e.end_date || e.start_date;
+      let list = events.filter(e => !type || e.event_type === type);
+      if (view === "upcoming") list = list.filter(e => endOf(e) >= t);
+      else if (view === "month") list = list.filter(e => e.start_date <= monthEnd && endOf(e) >= monthStart);
+      else if (view === "past") list = list.filter(e => endOf(e) < t).reverse();
+
+      if (!list.length) { $("list").innerHTML = '<div class="notice">No events to show.</div>'; return; }
+
+      let html = "", lastMonth = "";
+      list.forEach(e => {
+        const month = e.start_date.slice(0, 7);
+        if (month !== lastMonth) {
+          lastMonth = month;
+          html += `<h3 class="month-title">${dt(e.start_date).toLocaleDateString(undefined, { month: "long", year: "numeric" })}</h3>`;
+        }
+        const [label, emoji] = TYPES[e.event_type] || TYPES.other;
+        const range = e.end_date && e.end_date !== e.start_date ? fmt(e.start_date) + " to " + fmt(e.end_date) : fmt(e.start_date);
+        html += `<div class="event ${endOf(e) < t ? "past" : ""}">
+          <div class="date"><b>${dt(e.start_date).getDate()}</b><span>${dt(e.start_date).toLocaleDateString(undefined, { month: "short" })}</span></div>
+          <div class="body">
+            <b>${esc(e.title)}</b> <span class="pill aud">${emoji} ${label}</span>
+            <div class="when">${esc(range)}</div>
+            ${e.description ? `<div class="desc">${esc(e.description)}</div>` : ""}
+            ${canEdit ? `<div class="actions" style="margin-top:8px"><button class="small" onclick="editEvent(${e.id})">Edit</button>
+              <button class="small danger" onclick="removeEvent(${e.id})">Delete</button></div>` : ""}
+          </div></div>`;
+      });
+      $("list").innerHTML = html;
+    }
+
+    function resetForm() {
+      editing = null;
+      ["eTitle", "eEnd", "eDesc"].forEach(id => $(id).value = "");
+      $("eStart").value = today(); $("eType").value = "other";
+      $("formTitle").textContent = "Add an event"; $("saveBtn").textContent = "Save event"; $("cancelBtn").style.display = "none";
+    }
+    function editEvent(id) {
+      const e = events.find(x => x.id === id); editing = id;
+      $("eTitle").value = e.title; $("eType").value = e.event_type || "other";
+      $("eStart").value = e.start_date; $("eEnd").value = e.end_date || ""; $("eDesc").value = e.description || "";
+      $("formTitle").textContent = "Edit event"; $("saveBtn").textContent = "Save changes"; $("cancelBtn").style.display = "";
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+    async function saveEvent() {
+      const d = { title: val("eTitle"), event_type: $("eType").value, start_date: val("eStart"),
+                  end_date: val("eEnd") || null, description: $("eDesc").value.trim() || null };
+      if (!d.title || !d.start_date) { showMsg("Please enter a title and a start date.", false); return; }
+      if (d.end_date && d.end_date < d.start_date) { showMsg("The end date cannot be before the start date.", false); return; }
+      const { error } = editing ? await db.from("events").update(d).eq("id", editing) : await db.from("events").insert(d);
+      if (error) { showMsg("Could not save: " + error.message, false); return; }
+      showMsg(editing ? "Event updated ✔" : "Event added ✔", true);
+      resetForm(); load();
+    }
+    async function removeEvent(id) {
+      if (!confirm("Delete this event?")) return;
+      const { error } = await db.from("events").delete().eq("id", id);
+      if (error) { showMsg("Could not delete: " + error.message, false); return; }
+      showMsg("Event deleted ✔", true); load();
+    }
+
+    $("saveBtn").addEventListener("click", saveEvent);
+    $("cancelBtn").addEventListener("click", resetForm);
+    $("fView").addEventListener("change", draw);
+    $("fType").addEventListener("change", draw);
+    start();
+  </script>
+</body>
+</html>

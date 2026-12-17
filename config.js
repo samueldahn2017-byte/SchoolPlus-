@@ -472,3 +472,20 @@ document.addEventListener("DOMContentLoaded", () => {
 SEARCH_ROLES.forEach(r => { if (MENUS[r] && !MENUS[r].includes("Search")) MENUS[r].push("Search"); });
 ICONS.Search = "🔎";
 PAGES.Search = "search.html";
+
+// ===== Transport =====
+MENUS.admin.push("Transport", "Routes", "Bus Roll");
+MENUS.principal.push("Transport", "Routes");
+MENUS.vice_principal.push("Transport", "Routes");
+MENUS.accountant.push("Transport Fees");
+MENUS.parent.push("My Bus");
+MENUS.student.push("My Bus");
+MENUS.transport = ["Transport", "Routes", "Bus Roll", "Announcements", "Messages"];
+ICONS.Transport = "🚌"; ICONS.Routes = "🛣️"; ICONS["Bus Roll"] = "📋"; ICONS["Transport Fees"] = "🚌"; ICONS["My Bus"] = "🚌";
+PAGES.Transport = "transport.html"; PAGES.Routes = "routes.html"; PAGES["Bus Roll"] = "busroll.html";
+PAGES["Transport Fees"] = "routes.html"; PAGES["My Bus"] = "mybus.html";
+
+// ===== Events =====
+["admin","registrar","accountant","teacher","librarian","nurse","staff","transport","student","parent"]
+  .forEach(r => { if (MENUS[r] && !MENUS[r].includes("Events")) MENUS[r].push("Events"); });
+PAGES.Events = "events.html";
